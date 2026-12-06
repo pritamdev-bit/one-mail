@@ -1,18 +1,102 @@
 # One Mail
 
-A multi-account email client for Windows, macOS and Linux — one unified inbox for Gmail, Zoho, Yahoo, iCloud and Outlook. Built with Tauri v2 + React + TypeScript (frontend) and Rust (IMAP/SMTP backend, local SQLite, OS keychain).
+A multi-account desktop email client for **Windows, macOS and Linux** — every account in one unified inbox, with a local cache so it opens instantly and works offline. Built with **Tauri v2 + React + TypeScript** (frontend) and **Rust** (IMAP/SMTP backend, SQLite storage, OS keychain secrets). No Electron.
 
-See [`plan.md`](plan.md) for the project plan and [`research/provider-crates-tauri-verification.md`](research/provider-crates-tauri-verification.md) for the verified provider/API research behind it.
+See [`plan.md`](plan.md) for the full project plan, design system, and phase roadmap, and [`research/provider-crates-tauri-verification.md`](research/provider-crates-tauri-verification.md) for the primary-source research behind the provider presets and crate choices.
 
-## Development
+## Status
+
+| Phase | State |
+|---|---|
+| 0 — Tauri + React + TS scaffold | ✅ |
+| 1 — Gmail OAuth2 + INBOX headers | ✅ |
+| 2 — Multiple accounts + secure storage | ✅ (Gmail ×2 and Zoho verified live; Yahoo/iCloud presets implemented) |
+| 3 — Local cache + incremental sync | ✅ |
+| 4 — Read, send, reply | ✅ |
+| 5 — Everyday features (IDLE, folders, search, delete/archive) | 🚧 planned |
+| 6 — Outlook.com OAuth2 | 🚧 planned |
+| 7 — Packaging, signing, auto-update | 🚧 planned |
+| 8 — Themes (finishing touch) | 🚧 planned |
+
+## Features (through Phase 4)
+
+- **Multi-account unified inbox** — Gmail (OAuth2 sign-in, multiple Google accounts), Zoho Mail (personal/free incl. India `.in`, and paid-org regions; account password or app-specific password when 2FA is on), Yahoo Mail and iCloud Mail (app-password presets). Add/Test/Delete accounts from the sidebar, with per-provider setup guidance in the Add Account form.
+- **Local cache + incremental sync** — messages are stored in SQLite and synced by UID delta (`last_uid` + `uid_validity` per mailbox), so the inbox renders instantly from cache and Refresh only fetches what's new. Per-account sync errors never block other accounts.
+- **Reading pane with automatic format detection** — genuinely authored HTML renders in a sanitized, sandboxed iframe (inline `cid:` images embedded, so newsletters display completely); markdown-looking plain text renders as markdown; anything else is clean plain text. Opened messages show a snippet in the list.
+- **Attachments** — listed with sizes; **Save** writes the decoded file to your OS Downloads folder.
+- **Compose & reply** — plain-text sending via SMTP from the account of your choice: XOAUTH2 for Gmail, PLAIN/LOGIN for password providers, always over TLS.
+- **Read/unread** — opening a message marks it read on the server; the reading pane can toggle the flag either way (synced + cached).
+- **Desktop UI details** — dark primary theme (IBM Plex Mono, follows your OS text-size setting), draggable sidebar that collapses to an icons-only rail, top-center toasts for confirmations, slim themed scrollbars.
+
+**Security:** passwords and OAuth refresh tokens live **only in the OS keychain** (never in SQLite, config files, or logs); connections are TLS-only; HTML mail is sanitized and sandboxed before display. The git-ignored `dev-config.toml` / `dev-oauth.json` files exist only for the Phase 1 OAuth spike client credentials — account secrets themselves are in the keychain.
+
+## Getting started
+
+**Prerequisites:** Node.js LTS, Rust (stable, via [rustup](https://www.rust-lang.org/tools/install)), and the Tauri platform prerequisites for your OS — see the [Tauri prerequisites guide](https://v2.tauri.app/start/prerequisites/) (Windows: C++ Build Tools + WebView2; macOS: Xcode; Linux: distro webkit/build packages).
 
 ```sh
 npm install
 npm run tauri dev
 ```
 
-Phase 1 Gmail OAuth2 setup: copy `dev-config.example.toml` to `dev-config.toml`, fill in your Google OAuth client (Desktop app), then click "Sign in with Google" in the app. `dev-config.toml` and the generated `dev-oauth.json` are git-ignored.
+Other useful commands:
 
-## Recommended IDE Setup
+```sh
+npm run tauri build   # production installers
+npx tsc --noEmit      # frontend typecheck
+cd src-tauri && cargo test   # Rust unit tests (SQLite cache, FTS5, snippets, inline images)
+```
+
+### Gmail (OAuth2) setup
+
+Gmail accounts use Google sign-in — there are no Gmail app passwords. One-time setup (~10 min, details in [`dev-config.example.toml`](dev-config.example.toml)):
+
+1. Create/select a Google Cloud project and enable the **Gmail API**.
+2. Configure the **OAuth consent screen** (External; add scope `https://mail.google.com/`; add your Google account(s) as test users).
+3. Create an **OAuth client ID** of type **Desktop app** and copy its ID/secret into a local `dev-config.toml` (copy the example file; it and the generated `dev-oauth.json` are git-ignored), along with your email.
+4. In One Mail: **+ Add account → Gmail → Sign in with Google**, approve in the browser, then **Add account**. The refresh token is stored in your OS keychain.
+
+### Zoho Mail
+
+Enable IMAP first in Zoho webmail (**Settings → Mail Accounts → IMAP Access**), then add the account in One Mail with the variant matching your account type/region. With Zoho 2FA on, use an app-specific password (Zoho Accounts → Security → App passwords); the full guided first-time flow is described in `plan.md` §4.
+
+## Architecture
+
+```
+Account configs ─► Sync engine (IMAP) ─► Local SQLite ─► UI (unified inbox)
+   (keychain secrets)      └► SMTP (lettre, sending)
+```
+
+| Layer | Choice |
+|---|---|
+| App shell | Tauri v2 (system webview, no Electron) |
+| UI | React + TypeScript + Vite, IBM Plex Mono |
+| Backend | Rust (`src-tauri/src/lib.rs`) — account manager, IMAP sync engine, SMTP sender, SQLite store |
+| Local DB | SQLite via `rusqlite` (bundled; includes FTS5) |
+| Secrets | OS keychain via `keyring` v4 (`v1` feature) |
+| IMAP | `async-imap` 0.12 (UID search/fetch, IDLE-ready), `tokio-native-tls` |
+| Parsing | `mail-parser` 1.0 (`MessageParser` v1 API) |
+| SMTP | `lettre` 0.11 (PLAIN/LOGIN, XOAUTH2) |
+
+The UI never talks to a mail server directly: it reads the SQLite cache, and sends commands to the Rust backend.
+
+## Project structure
+
+```
+src/               React + TypeScript UI (inbox, reading pane, compose, accounts)
+src-tauri/src/     Rust backend (commands: accounts, sync, detail, send, OAuth, keychain)
+research/          Primary-source verification notes behind plan.md §4/§10
+plan.md            Project plan: phases, presets, data model, design system, themes roadmap
+dev-config.example.toml   Gmail OAuth client template (copy to git-ignored dev-config.toml)
+```
+
+## Roadmap
+
+- **Phase 5** — IMAP IDLE live updates, real folders (Sent/Drafts/Trash/Archive), FTS5 search over the whole cache, delete/archive.
+- **Phase 6** — Outlook.com via Microsoft Entra OAuth2 (XOAUTH2 for IMAP + SMTP).
+- **Phase 7** — Installers, code signing/notarization, auto-update.
+- **Phase 8 (finishing touch)** — Theme system: Dark (primary, current), Monochrome, and Light (orange accent) with a persisted switcher.
+
+## Recommended IDE setup
 
 - [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
