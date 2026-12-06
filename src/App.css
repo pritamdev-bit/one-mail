@@ -1,0 +1,1306 @@
+/* One Mail — design tokens from the approved target (2026-12-06).
+   Cream #f6f7eb on black #0f0f0f, sidebar #222222, accent #e94f37,
+   IBM Plex Mono throughout. */
+:root {
+  --bg: #0f0f0f;
+  --sidebar: #222222;
+  --text: #f6f7eb;
+  --muted: rgba(246, 247, 235, 0.62);
+  --faint: rgba(246, 247, 235, 0.45);
+  --accent: #e94f37;
+  --line: rgba(246, 247, 235, 0.16);
+  --panel: #222222;
+  --search-bg: #222222;
+  --input-bg: #0f0f0f;
+
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: calc(12px * var(--text-scale, 1));
+  line-height: 1.45;
+  font-weight: 400;
+  color: var(--text);
+  background-color: var(--bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Slim themed scrollbars (WebView2/Chromium + standard property) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #3d3d3d #0f0f0f;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0f0f0f;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #3d3d3d;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--accent);
+}
+
+::-webkit-scrollbar-corner {
+  background: #0f0f0f;
+}
+
+/* Sidebar sits on #222222 — its scrollbar track matches */
+.sidebar-scroll {
+  scrollbar-color: #4a4a4a #222222;
+  scrollbar-gutter: stable;
+}
+
+.sidebar-scroll::-webkit-scrollbar-track {
+  background: #222222;
+}
+
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  background: #4a4a4a;
+}
+
+.sidebar-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--accent);
+}
+
+.content {
+  scrollbar-gutter: stable;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text);
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--text);
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.inline-icon {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+}
+
+/* ---------- Shell ---------- */
+
+.app-shell {
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+}
+
+/* ---------- Sidebar ---------- */
+
+.sidebar {
+  width: var(--sidebar-width, 25.5%);
+  min-width: 68px;
+  flex: 0 0 var(--sidebar-width, 25.5%);
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 18px 0;
+}
+
+.sidebar-resizer {
+  flex: 0 0 10px;
+  margin: 0 -5px;
+  z-index: 5;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.resizer-grip {
+  width: 3px;
+  height: 100%;
+  min-height: 40px;
+  border-radius: 2px;
+  background: rgba(246, 247, 235, 0.18);
+  pointer-events: none;
+  transition: background 0.15s ease;
+}
+
+.sidebar-resizer:hover,
+.sidebar-resizer:focus-visible {
+  background: transparent;
+  outline: none;
+}
+
+.sidebar-resizer:hover .resizer-grip,
+.sidebar-resizer:focus-visible .resizer-grip {
+  background: var(--accent);
+}
+
+/* Icons-only rail mode (dragged below 200px): logo, Compose pencil,
+   provider icons, and + remain; labels/accounts hide until expanded. */
+.sidebar.icon-only {
+  padding: 20px 10px 0;
+}
+
+.sidebar.icon-only .brand {
+  justify-content: center;
+  margin-bottom: 18px;
+}
+
+.sidebar.icon-only .brand-name,
+.sidebar.icon-only .section-label,
+.sidebar.icon-only .provider-label,
+.sidebar.icon-only .chevron-btn,
+.sidebar.icon-only .account-row,
+.sidebar.icon-only .compose-label,
+.sidebar.icon-only .add-label,
+.sidebar.icon-only .add-form {
+  display: none;
+}
+
+.sidebar.icon-only .compose-btn {
+  justify-content: center;
+  padding: 13px 0;
+  background: transparent;
+  border-radius: 6px;
+}
+
+.sidebar.icon-only .provider-header {
+  justify-content: center;
+  padding: 8px 0;
+}
+
+.sidebar.icon-only .provider-group {
+  margin-bottom: 10px;
+}
+
+.sidebar.icon-only .add-account-btn {
+  justify-content: center;
+}
+
+/* Optical alignment: every rail glyph shares one centre axis. The pencil
+   glyph's mass sits top-right and the cloud path is right-of-centre in its
+   viewBox, so nudge those two left a touch. */
+/* Logo uses the same 24×24 box as the provider icons (see .logo-mark
+   below), so its centre aligns with theirs in both modes. Icon-only
+   mode gets one small optical nudge left: */
+.sidebar.icon-only .brand .logo-mark {
+  transform: translateX(-4px);
+}
+
+.sidebar.icon-only .compose-btn .inline-icon {
+  transform: translateX(-5px);
+}
+
+.sidebar.icon-only .provider-icon-cloud {
+  transform: translateX(-2px);
+}
+
+/* Hover affordance in rail mode: a soft highlight tile behind the icon
+   (plus the native tooltip from the title attribute). */
+.sidebar.icon-only .provider-header {
+  border-radius: 6px;
+}
+
+.sidebar.icon-only .provider-header:hover,
+.sidebar.icon-only .provider-header:focus-visible {
+  background: rgba(246, 247, 235, 0.1);
+}
+
+.sidebar.icon-only .compose-btn:hover:not(:disabled) {
+  background: rgba(246, 247, 235, 0.1);
+}
+
+.sidebar.icon-only .add-account-btn {
+  border-radius: 6px;
+}
+
+.sidebar.icon-only .add-account-btn:hover:not(:disabled) {
+  background: rgba(246, 247, 235, 0.1);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 22px;
+}
+
+.logo-mark {
+  width: 24px;
+  height: 24px;
+  fill: var(--accent);
+  flex: 0 0 auto;
+}
+
+.brand-name {
+  font-size: 1.7333rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.compose-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 13px 16px;
+  margin-bottom: 10px;
+  background: #0f0f0f;
+  color: var(--text);
+  font-size: 1.1333rem;
+  font-weight: 600;
+  border-radius: 2px;
+}
+
+.compose-btn .inline-icon {
+  color: var(--accent);
+}
+
+.compose-btn:hover:not(:disabled) {
+  background: #000000;
+}
+
+/* Gmail (OAuth) action inside the Add Account form — replaces Test/Add
+   until Google sign-in completes (then Test/Add take over, like others). */
+.add-form button.google-signin-btn {
+  width: 100%;
+  padding: 10px 14px;
+  background: #0f0f0f;
+  color: var(--text);
+  font-size: 0.9333rem;
+  font-weight: 600;
+  border: 1px solid transparent;
+  border-radius: 2px;
+}
+
+.add-form .google-row .google-signin-btn {
+  flex: 1;
+  width: auto;
+}
+
+.add-form button.google-signin-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  padding: 10px 14px;
+}
+
+.sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.section-label {
+  font-size: 0.8667rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text);
+  margin: 4px 0 14px;
+}
+
+.provider-group {
+  margin-bottom: 18px;
+}
+
+.provider-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  padding: 4px 0;
+}
+
+.provider-header:hover .provider-label {
+  color: var(--accent);
+}
+
+.provider-icon {
+  width: 24px;
+  height: 24px;
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.provider-label {
+  font-size: 1.2667rem;
+  font-weight: 600;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chevron-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.chevron {
+  width: 18px;
+  height: 18px;
+  transition: transform 0.15s ease;
+}
+
+.provider-header[aria-expanded="false"] .chevron {
+  transform: rotate(-90deg);
+}
+
+.account-row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  margin: 2px 0 2px 36px;
+  border-left: 4px solid transparent;
+}
+
+.account-row.selected {
+  background: var(--bg);
+  border-left-color: var(--accent);
+}
+
+.account-select {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  padding: 7px 10px;
+  font-size: 1rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-row.selected .account-select {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.account-actions {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  background: var(--sidebar);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.account-row.selected .account-actions {
+  background: var(--bg);
+}
+
+.account-row:hover .account-actions,
+.account-row:focus-within .account-actions {
+  pointer-events: auto;
+}
+
+.account-row:hover .account-actions,
+.account-row:focus-within .account-actions {
+  opacity: 1;
+}
+
+.account-action {
+  padding: 4px 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.account-action:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.add-account-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 2px 18px;
+  border-top: 1px solid var(--line);
+  font-size: 1.0667rem;
+  color: var(--text);
+  text-align: left;
+}
+
+.add-account-btn .plus {
+  color: var(--accent);
+  font-size: 1.4667rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.add-account-btn:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+/* Add-account form (in sidebar) */
+
+.add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 6px 0 18px 0;
+  padding: 14px;
+  background: rgba(15, 15, 15, 0.55);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.add-form label,
+.compose-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.8667rem;
+  color: var(--muted);
+}
+
+.add-form input,
+.add-form select,
+.compose-form input,
+.compose-form select,
+.compose-form textarea {
+  padding: 8px 10px;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.9333rem;
+}
+
+.add-form select option {
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* Password field: custom eye toggle (cream on dark — the native WebView2
+   reveal icon renders dark and invisible on our background, so hide it). */
+.password-wrap {
+  position: relative;
+  display: block;
+}
+
+.password-wrap .password-input {
+  width: 100%;
+  padding-right: 42px;
+}
+
+.password-input::-ms-reveal,
+.password-input::-ms-clear {
+  display: none;
+}
+
+.add-form button.password-eye {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  color: var(--text);
+  opacity: 0.85;
+  background: transparent;
+  box-shadow: none;
+}
+
+.add-form button.password-eye .eye-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.add-form button.password-eye:hover:not(:disabled) {
+  color: var(--accent);
+  opacity: 1;
+  border: none;
+  padding: 0;
+}
+
+.setup-steps {
+  font-size: 0.8333rem;
+  line-height: 1.5;
+  color: var(--muted);
+  margin: 2px 0;
+}
+
+.form-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.form-actions button {
+  padding: 8px 12px;
+  background: #0f0f0f;
+  color: var(--text);
+  font-size: 0.8667rem;
+  font-weight: 600;
+  border-radius: 2px;
+}
+
+.form-actions button:hover:not(:disabled) {
+  border: 1px solid var(--accent);
+  padding: 7px 11px;
+}
+
+/* ---------- Main ---------- */
+
+.main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 28px 10px;
+  flex: 0 0 auto;
+}
+
+.account-selector {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.account-selector-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 1.1333rem;
+  color: var(--text);
+  padding: 6px 4px;
+  max-width: 420px;
+}
+
+.account-selector-btn .chevron {
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  cursor: default;
+}
+
+.account-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 21;
+  min-width: 280px;
+  max-width: 420px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+}
+
+.account-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  padding: 9px 10px;
+  font-size: 0.9333rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.account-menu button:hover {
+  background: rgba(246, 247, 235, 0.06);
+  color: var(--text);
+}
+
+.account-menu button.active {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.account-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: 0 0 10px;
+}
+
+.menu-provider {
+  margin-left: auto;
+  padding-left: 16px;
+  font-size: 0.8rem;
+  color: var(--faint);
+  text-transform: capitalize;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  color: var(--muted);
+  border-radius: 2px;
+}
+
+.icon-btn:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.search-box {
+  position: relative;
+  width: 300px;
+  max-width: 38vw;
+}
+
+.search-box .search-icon {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+  pointer-events: none;
+}
+
+.search-box input {
+  width: 100%;
+  padding: 11px 14px 11px 40px;
+  background: var(--search-bg);
+  border: none;
+  border-radius: 2px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 1rem;
+}
+
+.search-box input::placeholder {
+  color: var(--muted);
+}
+
+.content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 28px 40px;
+}
+
+.title-inline {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+
+.title-inline h1 {
+  font-size: 1.5rem;
+  line-height: 1.1;
+  font-weight: 700;
+  margin: 0;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.unread-count {
+  font-size: 1.0667rem;
+  color: var(--muted);
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 34px;
+  margin-top: 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.tab {
+  font-size: 1.2667rem;
+  color: var(--muted);
+  padding: 8px 2px 12px;
+  border-bottom: 4px solid transparent;
+  margin-bottom: -1px;
+}
+
+.tab:hover {
+  color: var(--text);
+}
+
+.tab.active {
+  color: var(--text);
+  font-weight: 700;
+  border-bottom-color: var(--accent);
+}
+
+.tabs .refresh-btn {
+  margin-left: auto;
+  margin-right: -22px;
+  width: auto;
+  height: auto;
+  padding: 8px 2px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  transition: background 0.15s ease;
+}
+
+.tabs .refresh-btn .inline-icon {
+  color: var(--accent);
+  transition: transform 0.45s ease;
+}
+
+.tabs .refresh-btn:hover:not(:disabled) {
+  background: rgba(246, 247, 235, 0.1);
+}
+
+.tabs .refresh-btn:hover:not(:disabled) .inline-icon {
+  transform: rotate(360deg);
+}
+
+@keyframes refresh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tabs .refresh-btn:disabled .inline-icon {
+  animation: refresh-spin 1s linear infinite;
+}
+
+.filter-btn {
+  margin-left: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 1.1333rem;
+  color: var(--muted);
+  padding: 8px 2px 12px;
+}
+
+.filter-btn .inline-icon {
+  color: var(--accent);
+}
+
+.filter-btn:hover,
+.filter-btn.active {
+  color: var(--text);
+}
+
+.filter-btn.active {
+  font-weight: 700;
+}
+
+.status-line {
+  color: var(--muted);
+  font-size: 0.9333rem;
+  margin: 16px 0 0;
+}
+
+.empty-state {
+  color: var(--muted);
+  font-size: 1rem;
+  margin: 28px 0 0;
+}
+
+.inbox-error {
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  padding: 12px 16px;
+  margin: 16px 0 0;
+  color: var(--text);
+  font-size: 0.9333rem;
+}
+
+.inbox-error pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+  font-family: inherit;
+  font-size: 0.9rem;
+}
+
+.inbox-error ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+/* ---------- Message list ---------- */
+
+.day-group h2 {
+  font-size: 1.3333rem;
+  font-weight: 700;
+  margin: 26px 0 6px;
+}
+
+.message-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.message-row {
+  display: grid;
+  grid-template-columns: 26px 190px minmax(0, 1fr) 92px;
+  align-items: baseline;
+  column-gap: 14px;
+  padding: 13px 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.unread-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--accent);
+  align-self: center;
+  justify-self: center;
+  visibility: hidden;
+}
+
+.message-row.unread .unread-dot {
+  visibility: visible;
+}
+
+.message-sender {
+  font-size: 1.0667rem;
+  font-weight: 400;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.message-row.unread .message-sender {
+  font-weight: 700;
+}
+
+.message-subject {
+  font-size: 1.0667rem;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.message-row:not(.unread) .message-subject {
+  font-weight: 500;
+}
+
+.message-date {
+  font-size: 1rem;
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Phase 4: reading pane, compose, shared buttons ---------- */
+
+.btn {
+  padding: 8px 14px;
+  background: #0f0f0f;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  color: var(--text);
+  font-size: 0.9333rem;
+  font-weight: 600;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.btn.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.btn.small {
+  padding: 4px 10px;
+  font-size: 0.8333rem;
+}
+
+.btn.accent-btn {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.btn.accent-btn:hover:not(:disabled) {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.message-row {
+  cursor: pointer;
+}
+
+.message-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.message-snippet {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+/* Reading pane fills the available main-area height so the message uses
+   the whole window instead of a fixed-height box with dead space below. */
+.content:has(.reading-pane) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.reading-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-top: 10px;
+}
+
+.reading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.reading-subject {
+  font-size: 1.8667rem;
+  line-height: 1.25;
+  font-weight: 700;
+  margin: 0 0 8px;
+}
+
+.reading-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 0.9333rem;
+  margin: 0 0 16px;
+}
+
+.attachments {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 12px;
+}
+
+.attachment-chip {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: #222222;
+  font-size: 0.8667rem;
+  color: var(--text);
+}
+
+.attachment-error {
+  color: var(--accent);
+  font-size: 0.8667rem;
+  margin: 0 0 12px;
+}
+
+.email-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: #f6f7eb;
+}
+
+.email-text {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 1rem;
+  line-height: 1.6;
+  color: var(--text);
+  background: #101010;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  padding: 18px;
+  margin: 0;
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(0, 0, 0, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.compose-form {
+  width: min(680px, 100%);
+  max-height: 92vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 22px;
+  background: #222222;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+}
+
+.compose-form textarea {
+  resize: vertical;
+  min-height: 160px;
+}
+
+.compose-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.compose-head h2 {
+  margin: 0;
+  font-size: 1.3333rem;
+}
+
+.compose-actions {
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+/* ---------- Toasts (top-center) ---------- */
+
+.toast-container {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  max-width: min(560px, 90vw);
+}
+
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 100%;
+  padding: 11px 14px;
+  background: #222222;
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--accent);
+  border-radius: 0 0 4px 4px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  color: var(--text);
+  font-size: 0.9333rem;
+  animation: toast-in 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.toast.leaving {
+  animation: toast-out 0.3s ease-in forwards;
+}
+
+.toast-error {
+  border-top-color: #ff6b5e;
+}
+
+.toast-close {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  color: var(--muted);
+  font-size: 0.8667rem;
+}
+
+.toast-close:hover {
+  color: var(--text);
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-110%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes toast-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-110%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast,
+  .toast.leaving {
+    animation: none;
+  }
+}
+
+/* ---------- Narrow widths ---------- */
+
+@media (max-width: 1080px) {
+  .sidebar {
+    width: var(--sidebar-width, 280px);
+    flex-basis: var(--sidebar-width, 280px);
+  }
+
+  .message-row {
+    grid-template-columns: 22px 150px minmax(0, 1fr) 80px;
+  }
+
+  .search-box {
+    width: 220px;
+  }
+}
+
+@media (max-width: 860px) {
+  .app-shell {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .sidebar {
+    width: 100%;
+    flex: none;
+    max-height: 46vh;
+  }
+
+  .sidebar-resizer {
+    flex: 0 0 10px;
+    width: 100%;
+    margin: -5px 0;
+    cursor: row-resize;
+  }
+
+  .resizer-grip {
+    width: 100%;
+    min-width: 40px;
+    height: 3px;
+  }
+
+  .main {
+    min-height: 54vh;
+  }
+
+  .content {
+    overflow: visible;
+  }
+
+  .title-inline h1 {
+    font-size: 1.3333rem;
+  }
+
+  .tabs {
+    gap: 20px;
+    overflow-x: auto;
+  }
+
+  .message-row {
+    grid-template-columns: 20px minmax(0, 1fr) 74px;
+  }
+
+  .message-sender {
+    display: none;
+  }
+}

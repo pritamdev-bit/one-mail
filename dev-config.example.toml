@@ -1,0 +1,24 @@
+# Gmail OAuth2 setup (Phase 1) — COPY this file to dev-config.toml and fill
+# in your values. dev-config.toml and the generated dev-oauth.json are
+# git-ignored; never commit them, never paste secrets into chat/commits/logs.
+#
+# One-time Google Cloud setup (~10 min):
+#   1. console.cloud.google.com -> create/select a project.
+#   2. APIs & Services -> Library -> enable the Gmail API.
+#   3. APIs & Services -> OAuth consent screen -> External ->
+#      app name "One Mail", your Gmail as support + developer
+#      email -> Scopes: add https://mail.google.com/ ->
+#      Test users: add your own Gmail address -> Save.
+#      (Testing mode is fine for personal use. Note: refresh tokens for
+#      testing-mode apps expire after 7 days — just click "Sign in with
+#      Google" again when that happens.)
+#   4. APIs & Services -> Credentials -> Create credentials ->
+#      OAuth client ID -> Application type: Desktop app ->
+#      copy the Client ID and Client secret below.
+# Then in the app, click "Sign in with Google", approve in the browser,
+# and the access/refresh tokens are stored in dev-oauth.json (Phase 2 will
+# move tokens to the OS keychain).
+
+email = "you@gmail.com"
+google_client_id = "xxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxx.apps.googleusercontent.com"
+google_client_secret = "GOCSPX-xxxxxxxxxxxx"

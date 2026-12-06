@@ -1,0 +1,2541 @@
+// One Mail — Phase 1 spike: fetch latest Gmail INBOX headers over IMAP.
+//
+// Auth (switched to OAuth2 before Phase 1 shipped — plan.md D6): Google
+// discourages app passwords and may not offer them on all accounts, so
+// Gmail uses OAuth 2.0 + SASL XOAUTH2 like Outlook will in Phase 6.
+//
+// Spike credential storage (Phase 2 replaces this with the OS keychain):
+//   - OAuth client id/secret + email: env vars GOOGLE_CLIENT_ID /
+//     GOOGLE_CLIENT_SECRET / GMAIL_ADDRESS, or git-ignored `dev-config.toml`
+//     at the repo root (see dev-config.example.toml).
+//   - Access/refresh tokens from the browser sign-in flow are cached in
+//     git-ignored `dev-oauth.json` next to dev-config.toml (env override:
+//     GOOGLE_REFRESH_TOKEN).
+// Never commit dev-config.toml / dev-oauth.json.
+
+use futures_util::TryStreamExt;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const GMAIL_IMAP_HOST: &str = "imap.gmail.com";
+const GMAIL_IMAP_PORT: u16 = 993;
+const GMAIL_SCOPE: &str = "openid email https://mail.google.com/";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+
+type TlsStream = tokio_native_tls::TlsStream<TcpStream>;
+
+// ---------------------------------------------------------------------------
+// Config + token storage (Phase 1 spike only)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct GmailConfig {
+    email: String,
+    client_id: String,
+    client_secret: String,
+    config_dir: PathBuf,
+}
+
+fn config_value(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == key {
+                return Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn load_gmail_config() -> Result<GmailConfig, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("current dir: {e}"))?;
+
+    let env_email = std::env::var("GMAIL_ADDRESS").unwrap_or_default();
+    let env_id = std::env::var("GOOGLE_CLIENT_ID").unwrap_or_default();
+    let env_secret = std::env::var("GOOGLE_CLIENT_SECRET").unwrap_or_default();
+    if !env_id.trim().is_empty() && !env_secret.trim().is_empty() && !env_email.trim().is_empty() {
+        return Ok(GmailConfig {
+            email: env_email.trim().to_string(),
+            client_id: env_id.trim().to_string(),
+            client_secret: env_secret.trim().to_string(),
+            config_dir: cwd,
+        });
+    }
+
+    let candidates = [
+        cwd.join("dev-config.toml"),
+        cwd.join("..").join("dev-config.toml"),
+        cwd.join("src-tauri").join("..").join("dev-config.toml"),
+    ];
+    for path in &candidates {
+        if path.exists() {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let email = config_value(&text, "email").unwrap_or_default();
+            let client_id = config_value(&text, "google_client_id").unwrap_or_default();
+            let client_secret = config_value(&text, "google_client_secret").unwrap_or_default();
+            if email.trim().is_empty()
+                || client_id.trim().is_empty()
+                || client_secret.trim().is_empty()
+            {
+                return Err(
+                    "dev-config.toml is missing email / google_client_id / google_client_secret \
+                     — fill them in (see dev-config.example.toml), then click “Sign in with Google”."
+                        .to_string(),
+                );
+            }
+            let config_dir = path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| cwd.clone());
+            return Ok(GmailConfig {
+                email: email.trim().to_string(),
+                client_id: client_id.trim().to_string(),
+                client_secret: client_secret.trim().to_string(),
+                config_dir,
+            });
+        }
+    }
+
+    Err("No OAuth config found. Create dev-config.toml at the repo root \
+         (see dev-config.example.toml), or set GMAIL_ADDRESS / GOOGLE_CLIENT_ID / \
+         GOOGLE_CLIENT_SECRET env vars."
+        .to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredToken {
+    refresh_token: String,
+    #[serde(default)]
+    email: Option<String>,
+    access_token: Option<String>,
+    /// Unix seconds when the access token expires (with safety margin applied at save).
+    expires_at: u64,
+}
+
+fn token_path(cfg: &GmailConfig) -> PathBuf {
+    cfg.config_dir.join("dev-oauth.json")
+}
+
+fn load_stored_token(cfg: &GmailConfig) -> Option<StoredToken> {
+    if let Ok(refresh) = std::env::var("GOOGLE_REFRESH_TOKEN") {
+        if !refresh.trim().is_empty() {
+            return Some(StoredToken {
+                refresh_token: refresh.trim().to_string(),
+                email: None,
+                access_token: None,
+                expires_at: 0,
+            });
+        }
+    }
+    let text = std::fs::read_to_string(token_path(cfg)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_stored_token(cfg: &GmailConfig, token: &StoredToken) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(token).map_err(|e| e.to_string())?;
+    std::fs::write(token_path(cfg), text)
+        .map_err(|e| format!("saving {}: {e}", token_path(cfg).display()))
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// OAuth2 token endpoint
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    #[allow(dead_code)]
+    token_type: Option<String>,
+    #[allow(dead_code)]
+    scope: Option<String>,
+}
+
+async fn post_token(params: &[(&str, &str)]) -> Result<TokenResponse, String> {
+    let resp = reqwest::Client::new()
+        .post(TOKEN_URL)
+        .form(params)
+        .send()
+        .await
+        .map_err(|e| format!("token request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("token endpoint returned {status}: {body}"));
+    }
+    resp.json::<TokenResponse>()
+        .await
+        .map_err(|e| format!("parsing token response: {e}"))
+}
+
+async fn get_access_token(cfg: &GmailConfig, force_refresh: bool) -> Result<String, String> {
+    let stored = load_stored_token(cfg).ok_or_else(|| {
+        "Not signed in to Google yet — click “Sign in with Google”.".to_string()
+    })?;
+
+    if !force_refresh {
+        if let Some(access) = &stored.access_token {
+            if stored.expires_at > now_epoch() + 60 {
+                return Ok(access.clone());
+            }
+        }
+    }
+
+    let token = post_token(&[
+        ("client_id", &cfg.client_id),
+        ("client_secret", &cfg.client_secret),
+        ("refresh_token", &stored.refresh_token),
+        ("grant_type", "refresh_token"),
+    ])
+    .await?;
+
+    let updated = StoredToken {
+        // Google only returns a refresh token on (re)consent; keep the old one otherwise.
+        refresh_token: token.refresh_token.unwrap_or(stored.refresh_token),
+        email: stored.email.clone(),
+        access_token: Some(token.access_token.clone()),
+        expires_at: now_epoch() + token.expires_in.unwrap_or(3600).saturating_sub(60),
+    };
+    save_stored_token(cfg, &updated)?;
+    Ok(token.access_token)
+}
+
+// ---------------------------------------------------------------------------
+// OAuth2 sign-in flow (loopback redirect)
+// ---------------------------------------------------------------------------
+
+struct PendingSignIn {
+    redirect_uri: String,
+    receiver: tokio::sync::oneshot::Receiver<Result<String, String>>,
+}
+
+struct AppState {
+    pending: Mutex<Option<PendingSignIn>>,
+    /// Fired by `cancel_google_sign_in` to abandon a waiting browser sign-in
+    /// (the redirect listener task selects on this vs. `accept()`).
+    cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Begins the flow: binds an ephemeral loopback port (Google Desktop clients
+/// accept any loopback port), spawns the redirect listener, and returns the
+/// authorization URL for the frontend to open in the system browser.
+#[tauri::command]
+async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let cfg = load_gmail_config()?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("binding loopback redirect listener: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/");
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let accept_fut = async {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .map_err(|e| format!("accepting OAuth redirect: {e}"))?;
+            let mut buf = [0u8; 8192];
+            let n = socket
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("reading OAuth redirect: {e}"))?;
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let target = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+
+            let mut code: Option<String> = None;
+            let mut error: Option<String> = None;
+            if let Some(query) = target.split_once('?').map(|(_, q)| q) {
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k {
+                            "code" => code = Some(percent_decode(v)),
+                            "error" => error = Some(percent_decode(v)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let (ok, message): (bool, String) = match (&code, &error) {
+                (Some(_), None) => (
+                    true,
+                    "Sign-in complete — you can close this tab and return to One Mail.".to_string(),
+                ),
+                (None, Some(err)) => (false, format!("Google sign-in failed: {err}")),
+                _ => (false, "No authorization code received.".to_string()),
+            };
+            let status = if ok { "200 OK" } else { "400 Bad Request" };
+            let body = format!(
+                "<!doctype html><html><body style=\"font-family:sans-serif;padding:2rem\"><h1>One Mail</h1><p>{message}</p></body></html>"
+            );
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+
+            match (code, error) {
+                (Some(c), _) => Ok(c),
+                (None, Some(err)) => Err(format!("Google sign-in failed: {err}")),
+                (None, None) => Err("No authorization code in redirect.".to_string()),
+            }
+        };
+        // Abandoning the browser flow (Cancel button) resolves here immediately
+        // instead of leaving the UI waiting for a redirect that never comes.
+        let result = tokio::select! {
+            r = accept_fut => r,
+            _ = cancel_rx => Err("Sign-in cancelled.".to_string()),
+        };
+        let _ = tx.send(result);
+    });
+
+    let auth_url = format!(
+        "{AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&include_granted_scopes=true",
+        url_encode(&cfg.client_id),
+        url_encode(&redirect_uri),
+        url_encode(GMAIL_SCOPE),
+    );
+
+    *state.pending.lock().map_err(|e| e.to_string())? = Some(PendingSignIn {
+        redirect_uri,
+        receiver: rx,
+    });
+    *state.cancel.lock().map_err(|e| e.to_string())? = Some(cancel_tx);
+    Ok(auth_url)
+}
+
+/// Waits for the browser redirect, exchanges the code, stores tokens
+/// (dev-oauth.json, Phase 1 spike), and returns the signed-in email.
+#[tauri::command]
+async fn complete_google_sign_in(
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let cfg = load_gmail_config()?;
+    let pending = state
+        .pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .take()
+        .ok_or_else(|| "No sign-in in progress — click “Sign in with Google” first.".to_string())?;
+    // NB: the cancel sender intentionally stays in state while we wait —
+    // dropping it would resolve the listener's cancel branch immediately.
+
+    let code = tokio::time::timeout(Duration::from_secs(300), pending.receiver)
+        .await
+        .map_err(|_| "Timed out waiting for Google sign-in (5 min).".to_string())?
+        .map_err(|_| "Sign-in was cancelled.".to_string())??;
+
+    let token = post_token(&[
+        ("client_id", &cfg.client_id),
+        ("client_secret", &cfg.client_secret),
+        ("code", &code),
+        ("redirect_uri", &pending.redirect_uri),
+        ("grant_type", "authorization_code"),
+    ])
+    .await?;
+
+    let refresh_token = token.refresh_token.ok_or_else(|| {
+        "Google did not return a refresh token. Remove the app's access at \
+         myaccount.google.com/permissions and try signing in again so consent \
+         is re-requested with offline access."
+            .to_string()
+    })?;
+
+    // Identify the account actually signed in (may differ from dev-config email).
+    #[derive(Deserialize)]
+    struct UserInfo {
+        email: Option<String>,
+    }
+    let fetched_email = match reqwest::Client::new()
+        .get("https://openidconnect.googleapis.com/v1/userinfo")
+        .bearer_auth(&token.access_token)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<UserInfo>()
+            .await
+            .ok()
+            .and_then(|u| u.email)
+            .unwrap_or_else(|| cfg.email.clone()),
+        _ => cfg.email.clone(),
+    };
+
+    save_stored_token(
+        &cfg,
+        &StoredToken {
+            refresh_token,
+            email: Some(fetched_email.clone()),
+            access_token: Some(token.access_token),
+            expires_at: now_epoch() + token.expires_in.unwrap_or(3600).saturating_sub(60),
+        },
+    )?;
+    Ok(fetched_email)
+}
+
+/// Abandons a browser sign-in the user didn't finish: firing the cancel
+/// channel makes the redirect listener resolve with "Sign-in cancelled.",
+/// which unblocks `complete_google_sign_in` (and the UI) immediately.
+#[tauri::command]
+async fn cancel_google_sign_in(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let sender = state
+        .cancel
+        .lock()
+        .map_err(|e| e.to_string())?
+        .take();
+    if let Some(tx) = sender {
+        let _ = tx.send(());
+    }
+    Ok(())
+}
+
+/// OS text-scale factor (1.0 = 100%): Windows "Make text bigger" setting
+/// (HKCU\Control Panel\Accessibility\TextScaleFactor, percent; absent = 100%),
+/// GNOME text-scaling-factor on Linux, 1.0 elsewhere. The frontend multiplies
+/// its base font size by this so One Mail follows the system preferred size
+/// while keeping the IBM Plex Mono family.
+#[tauri::command]
+fn get_system_text_scale() -> f64 {
+    let mut scale = 1.0f64;
+
+    if cfg!(windows) {
+        if let Ok(out) = std::process::Command::new("reg")
+            .args(["query", r"HKCU\Control Panel\Accessibility", "/v", "TextScaleFactor"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(hex) = text.split("0x").nth(1) {
+                let hex = hex.trim().split_whitespace().next().unwrap_or("");
+                if let Ok(pct) = u32::from_str_radix(hex, 16) {
+                    if pct > 0 {
+                        scale = pct as f64 / 100.0;
+                    }
+                }
+            }
+        }
+    }
+
+    if cfg!(target_os = "linux") {
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "text-scaling-factor"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Ok(v) = text.trim().parse::<f64>() {
+                if v > 0.0 {
+                    scale = v;
+                }
+            }
+        }
+    }
+
+    scale.clamp(0.75, 2.5)
+}
+
+#[tauri::command]
+async fn google_auth_status() -> Result<bool, String> {
+    match load_gmail_config() {
+        Ok(cfg) => Ok(load_stored_token(&cfg).is_some()),
+        Err(_) => Ok(false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMAP via XOAUTH2
+// ---------------------------------------------------------------------------
+
+struct OAuth2Authenticator {
+    user: String,
+    access_token: String,
+}
+
+impl async_imap::Authenticator for &OAuth2Authenticator {
+    type Response = String;
+    fn process(&mut self, _: &[u8]) -> Self::Response {
+        format!(
+            "user={}\u{1}auth=Bearer {}\u{1}\u{1}",
+            self.user, self.access_token
+        )
+    }
+}
+
+async fn connect_imap_session(
+    email: &str,
+    access_token: &str,
+) -> Result<async_imap::Session<TlsStream>, String> {
+    let tcp = TcpStream::connect((GMAIL_IMAP_HOST, GMAIL_IMAP_PORT))
+        .await
+        .map_err(|e| format!("TCP connect to {GMAIL_IMAP_HOST}:{GMAIL_IMAP_PORT}: {e}"))?;
+
+    let tls_connector = tokio_native_tls::native_tls::TlsConnector::new()
+        .map_err(|e| format!("TLS connector: {e}"))?;
+    let tls_stream = tokio_native_tls::TlsConnector::from(tls_connector)
+        .connect(GMAIL_IMAP_HOST, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake with {GMAIL_IMAP_HOST}: {e}"))?;
+
+    let mut client = async_imap::Client::new(tls_stream);
+    // Consume the server greeting before authenticating.
+    let _greeting = client
+        .read_response()
+        .await
+        .map_err(|e| format!("reading IMAP greeting: {e}"))?;
+
+    let auth = OAuth2Authenticator {
+        user: email.to_string(),
+        access_token: access_token.to_string(),
+    };
+    client
+        .authenticate("XOAUTH2", &auth)
+        .await
+        .map_err(|(e, _client)| format!("IMAP XOAUTH2 login failed: {e}"))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageHeader {
+    uid: Option<u32>,
+    subject: String,
+    from_name: Option<String>,
+    from_addr: Option<String>,
+    // RFC 3339 string from the IMAP INTERNALDATE (fallback display value).
+    date: Option<String>,
+}
+
+#[tauri::command]
+async fn fetch_gmail_headers(limit: Option<u32>) -> Result<Vec<MessageHeader>, String> {
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let cfg = load_gmail_config()?;
+
+    // Access token from cache; on auth failure, force one refresh + retry
+    // (covers server-side revoked/expired tokens that look fresh locally).
+    let access = get_access_token(&cfg, false).await?;
+    let mut session = match connect_imap_session(&cfg.email, &access).await {
+        Ok(s) => s,
+        Err(first) => {
+            let refreshed = get_access_token(&cfg, true).await?;
+            connect_imap_session(&cfg.email, &refreshed).await.map_err(|e| {
+                format!("IMAP XOAUTH2 login failed after token refresh: {e}; first attempt: {first}")
+            })?
+        }
+    };
+
+    let mailbox = session
+        .select("INBOX")
+        .await
+        .map_err(|e| format!("SELECT INBOX failed: {e}"))?;
+
+    if mailbox.exists == 0 {
+        let _ = session.logout().await;
+        return Ok(Vec::new());
+    }
+
+    // Latest `limit` messages by sequence number, ascending.
+    let end = mailbox.exists;
+    let start = end.saturating_sub(limit - 1).max(1);
+    let sequence_set = format!("{start}:{end}");
+
+    let stream = session
+        .fetch(
+            &sequence_set,
+            "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+        )
+        .await
+        .map_err(|e| format!("FETCH failed: {e}"))?;
+    let messages: Vec<_> = stream
+        .try_collect()
+        .await
+        .map_err(|e| format!("FETCH stream: {e}"))?;
+
+    let mut headers = Vec::with_capacity(messages.len());
+    for fetch in &messages {
+        let (subject, from_name, from_addr) = match fetch.header() {
+            Some(bytes) => match mail_parser::MessageParser::new().parse(bytes) {
+                Some(parsed) => {
+                    let sender = parsed.from().and_then(|from| from.first());
+                    (
+                        parsed
+                            .subject()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "(no subject)".to_string()),
+                        sender.and_then(|m| m.name()).map(|s| s.to_string()),
+                        sender.and_then(|m| m.address()).map(|s| s.to_string()),
+                    )
+                }
+                None => ("(unparsable headers)".to_string(), None, None),
+            },
+            None => ("(no headers)".to_string(), None, None),
+        };
+
+        headers.push(MessageHeader {
+            uid: fetch.uid,
+            subject,
+            from_name,
+            from_addr,
+            date: fetch.internal_date().map(|d| d.to_rfc3339()),
+        });
+    }
+
+    let _ = session.logout().await;
+
+    // Newest first for the UI.
+    headers.reverse();
+    Ok(headers)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: accounts DB (SQLite), provider presets, OS keychain, unified fetch
+//
+// DB choice (provisional, plan U7/U8): rusqlite/bundled over sqlx — simpler
+// build (no compile-time query macros / DATABASE_URL), synchronous calls are
+// fine for the small accounts table. Bundled FTS5 availability is covered by
+// the `bundled_sqlite_has_fts5` test below. Revisit in Phase 3 if needed.
+// Secrets live ONLY in the OS keychain (keyring v1), keyed by account id.
+// ---------------------------------------------------------------------------
+
+const KEYCHAIN_SERVICE: &str = "com.local.onemail";
+const ACCOUNTS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    email TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    imap_host TEXT NOT NULL,
+    imap_port INTEGER NOT NULL,
+    imap_security TEXT NOT NULL,
+    smtp_host TEXT NOT NULL,
+    smtp_port INTEGER NOT NULL,
+    smtp_security TEXT NOT NULL,
+    imap_username TEXT NOT NULL,
+    smtp_username TEXT NOT NULL,
+    preset_variant TEXT NOT NULL DEFAULT '',
+    auth_type TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT '#888888',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mailboxes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    uid_validity INTEGER,
+    last_uid INTEGER NOT NULL DEFAULT 0,
+    exists_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (account_id, name)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL,
+    mailbox_id INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    message_id_header TEXT,
+    subject TEXT NOT NULL DEFAULT '',
+    from_name TEXT,
+    from_addr TEXT,
+    to_addrs TEXT,
+    date TEXT,
+    timestamp INTEGER,
+    snippet TEXT,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    has_attachments INTEGER NOT NULL DEFAULT 0,
+    body_text TEXT,
+    body_html TEXT,
+    UNIQUE (mailbox_id, uid)
+);
+CREATE INDEX IF NOT EXISTS messages_timestamp_idx ON messages (timestamp DESC);
+CREATE INDEX IF NOT EXISTS messages_account_timestamp_idx ON messages (account_id, timestamp DESC);
+";
+
+struct DbState {
+    conn: Mutex<rusqlite::Connection>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Account {
+    id: i64,
+    provider: String,
+    email: String,
+    display_name: String,
+    imap_host: String,
+    imap_port: i64,
+    imap_security: String,
+    smtp_host: String,
+    smtp_port: i64,
+    smtp_security: String,
+    imap_username: String,
+    smtp_username: String,
+    preset_variant: String,
+    auth_type: String,
+    color: String,
+}
+
+const ACCOUNT_SELECT: &str = "SELECT id, provider, email, display_name, imap_host, imap_port, \
+    imap_security, smtp_host, smtp_port, smtp_security, imap_username, smtp_username, \
+    preset_variant, auth_type, color FROM accounts";
+
+fn account_from_row(row: &rusqlite::Row) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: row.get(0)?,
+        provider: row.get(1)?,
+        email: row.get(2)?,
+        display_name: row.get(3)?,
+        imap_host: row.get(4)?,
+        imap_port: row.get(5)?,
+        imap_security: row.get(6)?,
+        smtp_host: row.get(7)?,
+        smtp_port: row.get(8)?,
+        smtp_security: row.get(9)?,
+        imap_username: row.get(10)?,
+        smtp_username: row.get(11)?,
+        preset_variant: row.get(12)?,
+        auth_type: row.get(13)?,
+        color: row.get(14)?,
+    })
+}
+
+fn list_accounts_from(conn: &rusqlite::Connection) -> Result<Vec<Account>, String> {
+    let mut stmt = conn
+        .prepare(&format!("{ACCOUNT_SELECT} ORDER BY id"))
+        .map_err(|e| format!("query accounts: {e}"))?;
+    let rows = stmt
+        .query_map([], account_from_row)
+        .map_err(|e| format!("query accounts: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+fn store_secret(account_id: i64, secret: &str) -> Result<(), String> {
+    let entry = keyring::v1::Entry::new(KEYCHAIN_SERVICE, &account_id.to_string())
+        .map_err(|e| format!("keychain entry: {e}"))?;
+    entry
+        .set_password(secret)
+        .map_err(|e| format!("keychain store: {e}"))
+}
+
+fn get_secret(account_id: i64) -> Result<String, String> {
+    let entry = keyring::v1::Entry::new(KEYCHAIN_SERVICE, &account_id.to_string())
+        .map_err(|e| format!("keychain entry: {e}"))?;
+    entry
+        .get_password()
+        .map_err(|e| format!("keychain read (is the account secret stored?): {e}"))
+}
+
+fn delete_secret(account_id: i64) {
+    if let Ok(entry) = keyring::v1::Entry::new(KEYCHAIN_SERVICE, &account_id.to_string()) {
+        let _ = entry.delete_credential();
+    }
+}
+
+// --- Provider presets (data, verified 2026-12-06 — plan.md §4) -------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PresetVariant {
+    value: String,
+    label: String,
+    imap_host: String,
+    smtp_host: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderPreset {
+    id: String,
+    label: String,
+    imap_host: String,
+    imap_port: u16,
+    imap_security: String,
+    smtp_host: String,
+    smtp_port: u16,
+    smtp_security: String,
+    auth_type: String, // "password" | "oauth2"
+    username_kind: String, // "email" | "icloud"
+    default_color: String,
+    variants: Vec<PresetVariant>,
+}
+
+fn variant(value: &str, label: &str, imap_host: &str, smtp_host: &str) -> PresetVariant {
+    PresetVariant {
+        value: value.to_string(),
+        label: label.to_string(),
+        imap_host: imap_host.to_string(),
+        smtp_host: smtp_host.to_string(),
+    }
+}
+
+fn provider_presets() -> Vec<ProviderPreset> {
+    vec![
+        ProviderPreset {
+            id: "gmail".into(),
+            label: "Gmail".into(),
+            imap_host: "imap.gmail.com".into(),
+            imap_port: 993,
+            imap_security: "implicit-tls".into(),
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_port: 587,
+            smtp_security: "starttls".into(),
+            auth_type: "oauth2".into(),
+            username_kind: "email".into(),
+            default_color: "#EA4335".into(),
+            variants: vec![variant("gmail", "Gmail", "imap.gmail.com", "smtp.gmail.com")],
+        },
+        ProviderPreset {
+            id: "zoho".into(),
+            label: "Zoho Mail".into(),
+            imap_host: "imap.zoho.com".into(),
+            imap_port: 993,
+            imap_security: "implicit-tls".into(),
+            smtp_host: "smtp.zoho.com".into(),
+            smtp_port: 465,
+            smtp_security: "implicit-tls".into(),
+            auth_type: "password".into(),
+            username_kind: "email".into(),
+            default_color: "#2262D2".into(),
+            variants: vec![
+                variant("personal", "Personal / free (.com)", "imap.zoho.com", "smtp.zoho.com"),
+                // India personal accounts (@zohomail.in): host by DC pattern (cf. .jp/.com.cn
+                // samples in Zoho autodiscovery docs) — confirm against the account's own
+                // Zoho server-configuration details if Test connection fails (U9).
+                variant("personal_in", "Personal / free — India (.in)", "imap.zoho.in", "smtp.zoho.in"),
+                variant("org_us", "Paid org — US (.com)", "imappro.zoho.com", "smtppro.zoho.com"),
+                variant("org_in", "Paid org — India (.in)", "imappro.zoho.in", "smtppro.zoho.in"),
+                variant("org_eu", "Paid org — Europe (.eu)", "imappro.zoho.eu", "smtppro.zoho.eu"),
+                variant("org_cn", "Paid org — China (.com.cn)", "imap.zoho.com.cn", "smtp.zoho.com.cn"),
+                variant("org_jp", "Paid org — Japan (.jp)", "imap.zoho.jp", "smtp.zoho.jp"),
+                variant("org_au", "Paid org — Australia (.com.au)", "imap.zoho.com.au", "smtp.zoho.com.au"),
+            ],
+        },
+        ProviderPreset {
+            id: "yahoo".into(),
+            label: "Yahoo Mail".into(),
+            imap_host: "imap.mail.yahoo.com".into(),
+            imap_port: 993,
+            imap_security: "implicit-tls".into(),
+            smtp_host: "smtp.mail.yahoo.com".into(),
+            smtp_port: 465,
+            smtp_security: "implicit-tls".into(),
+            auth_type: "password".into(),
+            username_kind: "email".into(),
+            default_color: "#6001D2".into(),
+            variants: vec![variant(
+                "yahoo",
+                "Yahoo Mail",
+                "imap.mail.yahoo.com",
+                "smtp.mail.yahoo.com",
+            )],
+        },
+        ProviderPreset {
+            id: "icloud".into(),
+            label: "iCloud Mail".into(),
+            imap_host: "imap.mail.me.com".into(),
+            imap_port: 993,
+            imap_security: "implicit-tls".into(),
+            smtp_host: "smtp.mail.me.com".into(),
+            smtp_port: 587,
+            smtp_security: "starttls".into(),
+            auth_type: "password".into(),
+            username_kind: "icloud".into(),
+            default_color: "#555555".into(),
+            variants: vec![variant("icloud", "iCloud Mail", "imap.mail.me.com", "smtp.mail.me.com")],
+        },
+    ]
+}
+
+fn resolve_preset(
+    provider: &str,
+    variant_value: &str,
+) -> Result<(ProviderPreset, PresetVariant), String> {
+    let preset = provider_presets()
+        .into_iter()
+        .find(|p| p.id == provider)
+        .ok_or_else(|| format!("unknown provider: {provider}"))?;
+    let variant = if variant_value.is_empty() {
+        preset.variants[0].clone()
+    } else {
+        preset
+            .variants
+            .iter()
+            .find(|v| v.value == variant_value)
+            .cloned()
+            .ok_or_else(|| format!("unknown variant '{variant_value}' for {provider}"))?
+    };
+    Ok((preset, variant))
+}
+
+fn derive_usernames(preset: &ProviderPreset, email: &str) -> (String, String) {
+    let imap_username = if preset.username_kind == "icloud" {
+        // Apple: IMAP username is usually just the name part; SMTP wants the full address (D4).
+        email.split('@').next().unwrap_or(email).to_string()
+    } else {
+        email.to_string()
+    };
+    (imap_username, email.to_string())
+}
+
+/// One-time seed: if there are no accounts yet but a Phase 1 Gmail sign-in
+/// exists (dev-oauth.json), create the Gmail account + keychain secret from
+/// it. Guarded by a meta flag so deleting the account later doesn't resurrect it.
+fn ensure_seed_gmail_account(conn: &rusqlite::Connection) -> Result<(), String> {
+    let seeded: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'gmail_seeded'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if seeded.is_some() {
+        return Ok(());
+    }
+    let Ok(cfg) = load_gmail_config() else {
+        return Ok(());
+    };
+    let Some(stored) = load_stored_token(&cfg) else {
+        return Ok(());
+    };
+    let email = stored.email.clone().unwrap_or_else(|| cfg.email.clone());
+    let (preset, variant) = resolve_preset("gmail", "gmail")?;
+    let (imap_username, smtp_username) = derive_usernames(&preset, &email);
+
+    conn.execute(
+        "INSERT INTO accounts (provider, email, display_name, imap_host, imap_port, \
+         imap_security, smtp_host, smtp_port, smtp_security, imap_username, smtp_username, \
+         preset_variant, auth_type, color) VALUES (?1,?2,'',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        rusqlite::params![
+            preset.id,
+            email,
+            variant.imap_host,
+            preset.imap_port as i64,
+            preset.imap_security,
+            variant.smtp_host,
+            preset.smtp_port as i64,
+            preset.smtp_security,
+            imap_username,
+            smtp_username,
+            variant.value,
+            preset.auth_type,
+            preset.default_color,
+        ],
+    )
+    .map_err(|e| format!("seeding Gmail account: {e}"))?;
+    let id = conn.last_insert_rowid();
+
+    if let Err(e) = store_secret(id, &stored.refresh_token) {
+        let _ = conn.execute("DELETE FROM accounts WHERE id = ?1", rusqlite::params![id]);
+        return Err(format!("seeding Gmail account secret into keychain: {e}"));
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('gmail_seeded', '1')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// --- Account commands --------------------------------------------------------
+
+#[tauri::command]
+fn list_provider_presets() -> Vec<ProviderPreset> {
+    provider_presets()
+}
+
+#[tauri::command]
+fn list_accounts(db: tauri::State<'_, DbState>) -> Result<Vec<Account>, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    ensure_seed_gmail_account(&conn)?;
+    list_accounts_from(&conn)
+}
+
+#[tauri::command]
+fn add_account(
+    db: tauri::State<'_, DbState>,
+    provider: String,
+    email: String,
+    display_name: Option<String>,
+    password: Option<String>,
+    preset_variant: Option<String>,
+) -> Result<Account, String> {
+    let email = email.trim().to_string();
+    if email.is_empty() || !email.contains('@') {
+        return Err("Enter a valid email address.".to_string());
+    }
+    let (preset, variant) = resolve_preset(&provider, preset_variant.as_deref().unwrap_or(""))?;
+
+    // Determine the secret to keychain-store (never written to SQLite).
+    // Usernames are derived below from the canonical email (OAuth sign-in
+    // may resolve to a different address than the form input).
+    let (secret, canonical_email) = if preset.auth_type == "oauth2" {
+        let cfg = load_gmail_config()?;
+        let stored = load_stored_token(&cfg)
+            .ok_or_else(|| "Not signed in to Google yet — use “Sign in with Google” first.".to_string())?;
+        let canonical = stored.email.clone().unwrap_or_else(|| email.clone());
+        (stored.refresh_token, canonical)
+    } else {
+        let pw = password.unwrap_or_default();
+        if pw.is_empty() {
+            return Err("Enter the account password / app password.".to_string());
+        }
+        (pw, email.clone())
+    };
+    // Re-derive usernames from the canonical email (OAuth sign-in may differ).
+    let (imap_username, smtp_username) = derive_usernames(&preset, &canonical_email);
+
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let duplicate: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM accounts WHERE provider = ?1 AND email = ?2",
+            rusqlite::params![preset.id, canonical_email],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if duplicate > 0 {
+        return Err("This account already exists.".to_string());
+    }
+
+    conn.execute(
+        "INSERT INTO accounts (provider, email, display_name, imap_host, imap_port, \
+         imap_security, smtp_host, smtp_port, smtp_security, imap_username, smtp_username, \
+         preset_variant, auth_type, color) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        rusqlite::params![
+            preset.id,
+            canonical_email,
+            display_name.unwrap_or_default(),
+            variant.imap_host,
+            preset.imap_port as i64,
+            preset.imap_security,
+            variant.smtp_host,
+            preset.smtp_port as i64,
+            preset.smtp_security,
+            imap_username,
+            smtp_username,
+            variant.value,
+            preset.auth_type,
+            preset.default_color,
+        ],
+    )
+    .map_err(|e| format!("insert account: {e}"))?;
+    let id = conn.last_insert_rowid();
+
+    if let Err(e) = store_secret(id, &secret) {
+        let _ = conn.execute("DELETE FROM accounts WHERE id = ?1", rusqlite::params![id]);
+        return Err(format!("storing secret in OS keychain: {e}"));
+    }
+
+    conn.query_row(
+        &format!("{ACCOUNT_SELECT} WHERE id = ?1"),
+        rusqlite::params![id],
+        account_from_row,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_account(db: tauri::State<'_, DbState>, account_id: i64) -> Result<(), String> {
+    {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        // Cascade-clear the Phase 3 cache for this account.
+        conn.execute(
+            "DELETE FROM messages WHERE account_id = ?1",
+            rusqlite::params![account_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM mailboxes WHERE account_id = ?1",
+            rusqlite::params![account_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM accounts WHERE id = ?1",
+            rusqlite::params![account_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    delete_secret(account_id);
+    Ok(())
+}
+
+// --- IMAP login (generic over preset) -----------------------------------------
+
+async fn wrap_tls(
+    tcp: TcpStream,
+    host: &str,
+) -> Result<tokio_native_tls::TlsStream<TcpStream>, String> {
+    let connector = tokio_native_tls::native_tls::TlsConnector::new()
+        .map_err(|e| format!("TLS connector: {e}"))?;
+    tokio_native_tls::TlsConnector::from(connector)
+        .connect(host, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake with {host}: {e}"))
+}
+
+/// Log in using a password or an OAuth2 access token (XOAUTH2).
+/// Only implicit-TLS IMAP is implemented in Phase 2 (all supported presets
+/// use port 993 implicit TLS; STARTTLS IMAP can be added with a preset).
+async fn imap_login(
+    account: &Account,
+    username: &str,
+    credential: &str,
+) -> Result<async_imap::Session<TlsStream>, String> {
+    if account.imap_security != "implicit-tls" {
+        return Err(format!(
+            "IMAP security mode '{}' is not implemented yet (only implicit-tls).",
+            account.imap_security
+        ));
+    }
+    let port = u16::try_from(account.imap_port).unwrap_or(993);
+    let tcp = TcpStream::connect((account.imap_host.as_str(), port))
+        .await
+        .map_err(|e| format!("TCP connect to {}:{}: {e}", account.imap_host, port))?;
+    let tls_stream = wrap_tls(tcp, &account.imap_host).await?;
+
+    let mut client = async_imap::Client::new(tls_stream);
+    let _greeting = client
+        .read_response()
+        .await
+        .map_err(|e| format!("reading IMAP greeting: {e}"))?;
+
+    if account.auth_type == "oauth2" {
+        let auth = OAuth2Authenticator {
+            user: username.to_string(),
+            access_token: credential.to_string(),
+        };
+        client
+            .authenticate("XOAUTH2", &auth)
+            .await
+            .map_err(|(e, _c)| format!("IMAP XOAUTH2 login failed: {e}"))
+    } else {
+        client
+            .login(username, credential)
+            .await
+            .map_err(|(e, _c)| format!("IMAP login failed: {e}"))
+    }
+}
+
+async fn account_imap_session(account: &Account, secret: &str) -> Result<async_imap::Session<TlsStream>, String> {
+    if account.auth_type == "oauth2" {
+        let cfg = load_gmail_config()?;
+        let token = post_token(&[
+            ("client_id", &cfg.client_id),
+            ("client_secret", &cfg.client_secret),
+            ("refresh_token", secret),
+            ("grant_type", "refresh_token"),
+        ])
+        .await
+        .map_err(|e| format!("refreshing Google access token: {e}"))?;
+        imap_login(account, &account.imap_username, &token.access_token).await
+    } else {
+        imap_login(account, &account.imap_username, secret).await
+    }
+}
+
+#[tauri::command]
+async fn test_connection_draft(
+    provider: String,
+    preset_variant: Option<String>,
+    email: String,
+    password: Option<String>,
+) -> Result<String, String> {
+    let email = email.trim().to_string();
+    let (preset, variant) = resolve_preset(&provider, preset_variant.as_deref().unwrap_or(""))?;
+    let (imap_username, smtp_username) = derive_usernames(&preset, &email);
+    let draft = Account {
+        id: 0,
+        provider: preset.id.clone(),
+        email: email.clone(),
+        display_name: String::new(),
+        imap_host: variant.imap_host.clone(),
+        imap_port: preset.imap_port as i64,
+        imap_security: preset.imap_security.clone(),
+        smtp_host: variant.smtp_host.clone(),
+        smtp_port: preset.smtp_port as i64,
+        smtp_security: preset.smtp_security.clone(),
+        imap_username,
+        smtp_username,
+        preset_variant: variant.value.clone(),
+        auth_type: preset.auth_type.clone(),
+        color: preset.default_color.clone(),
+    };
+
+    if draft.auth_type == "oauth2" {
+        let cfg = load_gmail_config()?;
+        let stored = load_stored_token(&cfg)
+            .ok_or_else(|| "Not signed in to Google yet — use “Sign in with Google” first.".to_string())?;
+        let mut session = account_imap_session(&draft, &stored.refresh_token).await?;
+        let _ = session.logout().await;
+    } else {
+        let pw = password.unwrap_or_default();
+        if pw.is_empty() {
+            return Err("Enter the account password / app password.".to_string());
+        }
+        let mut session = imap_login(&draft, &draft.imap_username.clone(), &pw).await?;
+        let _ = session.logout().await;
+    }
+    Ok(format!(
+        "Connected to {} ({}) as {}",
+        draft.imap_host, draft.imap_port, draft.imap_username
+    ))
+}
+
+#[tauri::command]
+async fn test_connection_account(
+    db: tauri::State<'_, DbState>,
+    account_id: i64,
+) -> Result<String, String> {
+    let account = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            &format!("{ACCOUNT_SELECT} WHERE id = ?1"),
+            rusqlite::params![account_id],
+            account_from_row,
+        )
+        .map_err(|e| format!("account not found: {e}"))?
+    };
+    let secret = get_secret(account_id)?;
+    let mut session = account_imap_session(&account, &secret).await?;
+    let _ = session.logout().await;
+    Ok(format!(
+        "Connected to {} ({}) as {}",
+        account.imap_host, account.imap_port, account.imap_username
+    ))
+}
+
+// --- Unified inbox fetch -------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnifiedMessage {
+    id: i64,
+    account_id: i64,
+    provider: String,
+    email: String,
+    color: String,
+    uid: Option<u32>,
+    subject: String,
+    from_name: Option<String>,
+    from_addr: Option<String>,
+    date: Option<String>,
+    timestamp: Option<i64>,
+    unread: bool,
+    snippet: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountFetchError {
+    account_id: i64,
+    email: String,
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchAllResult {
+    messages: Vec<UnifiedMessage>,
+    errors: Vec<AccountFetchError>,
+}
+
+async fn fetch_headers_for_session(
+    session: &mut async_imap::Session<TlsStream>,
+    account: &Account,
+    limit: u32,
+) -> Result<Vec<UnifiedMessage>, String> {
+    let mailbox = session
+        .select("INBOX")
+        .await
+        .map_err(|e| format!("SELECT INBOX failed: {e}"))?;
+    if mailbox.exists == 0 {
+        return Ok(Vec::new());
+    }
+    let end = mailbox.exists;
+    let start = end.saturating_sub(limit - 1).max(1);
+    let sequence_set = format!("{start}:{end}");
+
+    let stream = session
+        .fetch(
+            &sequence_set,
+            "(FLAGS UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+        )
+        .await
+        .map_err(|e| format!("FETCH failed: {e}"))?;
+    let messages: Vec<_> = stream
+        .try_collect()
+        .await
+        .map_err(|e| format!("FETCH stream: {e}"))?;
+
+    let mut out = Vec::with_capacity(messages.len());
+    for fetch in &messages {
+        let (subject, from_name, from_addr) = match fetch.header() {
+            Some(bytes) => match mail_parser::MessageParser::new().parse(bytes) {
+                Some(parsed) => {
+                    let sender = parsed.from().and_then(|from| from.first());
+                    (
+                        parsed
+                            .subject()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "(no subject)".to_string()),
+                        sender.and_then(|m| m.name()).map(|s| s.to_string()),
+                        sender.and_then(|m| m.address()).map(|s| s.to_string()),
+                    )
+                }
+                None => ("(unparsable headers)".to_string(), None, None),
+            },
+            None => ("(no headers)".to_string(), None, None),
+        };
+        let internal = fetch.internal_date();
+        // Flag debug rendering includes e.g. `Seen` for read messages (Phase 2 spike).
+        let flags_debug = format!("{:?}", fetch.flags().collect::<Vec<_>>());
+        out.push(UnifiedMessage {
+            id: 0,
+            account_id: account.id,
+            provider: account.provider.clone(),
+            email: account.email.clone(),
+            color: account.color.clone(),
+            uid: fetch.uid,
+            subject,
+            from_name,
+            from_addr,
+            date: internal.map(|d| d.to_rfc3339()),
+            timestamp: fetch.internal_date().map(|d| d.timestamp()),
+            unread: !flags_debug.contains("Seen"),
+            snippet: None,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn fetch_all_headers(
+    db: tauri::State<'_, DbState>,
+    limit: Option<u32>,
+) -> Result<FetchAllResult, String> {
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let accounts = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        ensure_seed_gmail_account(&conn)?;
+        list_accounts_from(&conn)?
+    };
+
+    let mut messages: Vec<UnifiedMessage> = Vec::new();
+    let mut errors: Vec<AccountFetchError> = Vec::new();
+
+    for account in &accounts {
+        let secret = match get_secret(account.id) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(AccountFetchError {
+                    account_id: account.id,
+                    email: account.email.clone(),
+                    message: e,
+                });
+                continue;
+            }
+        };
+        let mut session = match account_imap_session(account, &secret).await {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(AccountFetchError {
+                    account_id: account.id,
+                    email: account.email.clone(),
+                    message: e,
+                });
+                continue;
+            }
+        };
+        match fetch_headers_for_session(&mut session, account, limit).await {
+            Ok(mut msgs) => {
+                messages.append(&mut msgs);
+                let _ = session.logout().await;
+            }
+            Err(e) => {
+                errors.push(AccountFetchError {
+                    account_id: account.id,
+                    email: account.email.clone(),
+                    message: e,
+                });
+                let _ = session.logout().await;
+            }
+        }
+    }
+
+    messages.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    messages.truncate(200);
+    Ok(FetchAllResult { messages, errors })
+}
+
+// --- Phase 3: local cache + incremental (UID-delta) sync ---------------------
+
+#[derive(Debug, Clone)]
+struct FetchedHeader {
+    uid: u32,
+    subject: String,
+    from_name: Option<String>,
+    from_addr: Option<String>,
+    message_id: Option<String>,
+    date: Option<String>,
+    timestamp: Option<i64>,
+    unread: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountSyncStatus {
+    account_id: i64,
+    email: String,
+    fetched: usize,
+    last_uid: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncAllResult {
+    synced: Vec<AccountSyncStatus>,
+    errors: Vec<AccountFetchError>,
+}
+
+fn get_mailbox_state(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+) -> Result<Option<(i64, Option<i64>, i64)>, String> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT id, uid_validity, last_uid FROM mailboxes WHERE account_id = ?1 AND name = 'INBOX'",
+        rusqlite::params![account_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(|e| format!("query mailbox state: {e}"))
+}
+
+/// Writes one account's fetched headers into the cache. Handles the
+/// UIDVALIDITY reset (mailbox rebuilt on the server → drop cached messages
+/// for it and start the UID sequence over) and upserts on (mailbox_id, uid).
+/// Returns (headers applied, new last_uid).
+fn apply_sync_to_cache(
+    conn: &rusqlite::Connection,
+    account: &Account,
+    uid_validity: Option<u32>,
+    exists: u32,
+    headers: &[FetchedHeader],
+) -> Result<(usize, i64), String> {
+    let new_validity: Option<i64> = uid_validity.map(|v| v as i64);
+
+    let (mailbox_id, mut last_uid) = match get_mailbox_state(conn, account.id)? {
+        None => {
+            conn.execute(
+                "INSERT INTO mailboxes (account_id, name, uid_validity, last_uid, exists_count) \
+                 VALUES (?1, 'INBOX', ?2, 0, ?3)",
+                rusqlite::params![account.id, new_validity, exists as i64],
+            )
+            .map_err(|e| format!("insert mailbox: {e}"))?;
+            (conn.last_insert_rowid(), 0)
+        }
+        Some((id, current_validity, current_last)) => {
+            if current_validity != new_validity {
+                conn.execute(
+                    "DELETE FROM messages WHERE mailbox_id = ?1",
+                    rusqlite::params![id],
+                )
+                .map_err(|e| format!("clearing cache after UIDVALIDITY change: {e}"))?;
+                conn.execute(
+                    "UPDATE mailboxes SET uid_validity = ?1, last_uid = 0 WHERE id = ?2",
+                    rusqlite::params![new_validity, id],
+                )
+                .map_err(|e| format!("resetting mailbox after UIDVALIDITY change: {e}"))?;
+                (id, 0)
+            } else {
+                (id, current_last)
+            }
+        }
+    };
+
+    for h in headers {
+        conn.execute(
+            "INSERT INTO messages (account_id, mailbox_id, uid, message_id_header, subject, \
+             from_name, from_addr, date, timestamp, is_read, has_attachments) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0) \
+             ON CONFLICT (mailbox_id, uid) DO UPDATE SET \
+             message_id_header = excluded.message_id_header, \
+             subject = excluded.subject, from_name = excluded.from_name, \
+             from_addr = excluded.from_addr, date = excluded.date, \
+             timestamp = excluded.timestamp, is_read = excluded.is_read",
+            rusqlite::params![
+                account.id,
+                mailbox_id,
+                h.uid as i64,
+                h.message_id.as_deref(),
+                &h.subject,
+                h.from_name.as_deref(),
+                h.from_addr.as_deref(),
+                h.date.as_deref(),
+                h.timestamp,
+                if h.unread { 0 } else { 1 },
+            ],
+        )
+        .map_err(|e| format!("upsert message uid {}: {e}", h.uid))?;
+        if (h.uid as i64) > last_uid {
+            last_uid = h.uid as i64;
+        }
+    }
+
+    conn.execute(
+        "UPDATE mailboxes SET last_uid = ?1, exists_count = ?2, updated_at = datetime('now') WHERE id = ?3",
+        rusqlite::params![last_uid, exists as i64, mailbox_id],
+    )
+    .map_err(|e| format!("update mailbox state: {e}"))?;
+
+    Ok((headers.len(), last_uid))
+}
+
+fn unified_from_row(row: &rusqlite::Row) -> rusqlite::Result<UnifiedMessage> {
+    let is_read: i64 = row.get(10)?;
+    Ok(UnifiedMessage {
+        id: row.get(11)?,
+        account_id: row.get(0)?,
+        provider: row.get(1)?,
+        email: row.get(2)?,
+        color: row.get(3)?,
+        uid: row.get::<_, i64>(4)?.try_into().ok(),
+        subject: row.get(5)?,
+        from_name: row.get(6)?,
+        from_addr: row.get(7)?,
+        date: row.get(8)?,
+        timestamp: row.get(9)?,
+        unread: is_read == 0,
+        snippet: row.get(12)?,
+    })
+}
+
+const CACHED_SELECT: &str = "SELECT m.account_id, a.provider, a.email, a.color, m.uid, \
+    m.subject, m.from_name, m.from_addr, m.date, m.timestamp, m.is_read, m.id, m.snippet \
+    FROM messages m JOIN accounts a ON a.id = m.account_id";
+
+/// Cache-first inbox source: newest cached messages (optionally one account),
+/// no network. This is what the UI renders on startup (instant, offline-safe).
+#[tauri::command]
+fn get_cached_messages(
+    db: tauri::State<'_, DbState>,
+    account_id: Option<i64>,
+    limit: Option<i64>,
+) -> Result<Vec<UnifiedMessage>, String> {
+    let limit = limit.unwrap_or(200).clamp(1, 1000);
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    if let Some(account_id) = account_id {
+        let mut stmt = conn
+            .prepare(&format!(
+                "{CACHED_SELECT} WHERE m.account_id = ?1 \
+                 ORDER BY (m.timestamp IS NULL) ASC, m.timestamp DESC, m.id DESC LIMIT ?2"
+            ))
+            .map_err(|e| format!("query cached messages: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![account_id, limit], unified_from_row)
+            .map_err(|e| format!("query cached messages: {e}"))?;
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(&format!(
+                "{CACHED_SELECT} \
+                 ORDER BY (m.timestamp IS NULL) ASC, m.timestamp DESC, m.id DESC LIMIT ?1"
+            ))
+            .map_err(|e| format!("query cached messages: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![limit], unified_from_row)
+            .map_err(|e| format!("query cached messages: {e}"))?;
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(out)
+}
+
+/// Network half of one account's sync: SELECT INBOX, then UID-search the delta
+/// (UIDs > last_uid; on first sync, `ALL` sliced to the latest `limit`) and
+/// UIDFETCH just those headers. Returns (uid_validity, exists, headers).
+async fn sync_account_headers(
+    account: &Account,
+    secret: &str,
+    last_uid: i64,
+    limit: u32,
+) -> Result<(Option<u32>, u32, Vec<FetchedHeader>), String> {
+    let mut session = account_imap_session(account, secret).await?;
+
+    let mailbox = session
+        .select("INBOX")
+        .await
+        .map_err(|e| format!("SELECT INBOX failed: {e}"))?;
+    let uid_validity = mailbox.uid_validity;
+    let exists = mailbox.exists;
+    if exists == 0 {
+        let _ = session.logout().await;
+        return Ok((uid_validity, exists, Vec::new()));
+    }
+
+    // Fast path: SELECT's UIDNEXT already proves there is nothing new.
+    // (Needed because "UID <last+1>:*" is an inverted range when last_uid is
+    // the mailbox max — some servers (Gmail) normalize it and return the
+    // max message again, which would refetch duplicates on every sync.)
+    if last_uid > 0 {
+        if let Some(uid_next) = mailbox.uid_next {
+            if (last_uid as u32) >= uid_next.saturating_sub(1) {
+                let _ = session.logout().await;
+                return Ok((uid_validity, exists, Vec::new()));
+            }
+        }
+    }
+
+    let criteria = if last_uid > 0 {
+        format!("UID {}:*", last_uid + 1)
+    } else {
+        "ALL".to_string()
+    };
+    let mut uids: Vec<u32> = session
+        .uid_search(&criteria)
+        .await
+        .map_err(|e| format!("UID SEARCH failed: {e}"))?
+        .into_iter()
+        // Defence in depth: never trust the server's range handling — only
+        // UIDs strictly newer than last_uid count as a delta.
+        .filter(|u| last_uid == 0 || i64::from(*u) > last_uid)
+        .collect();
+    uids.sort_unstable();
+    if uids.is_empty() {
+        let _ = session.logout().await;
+        return Ok((uid_validity, exists, Vec::new()));
+    }
+
+    let selected: Vec<u32> = if last_uid > 0 {
+        uids
+    } else {
+        let skip = uids.len().saturating_sub(limit as usize);
+        uids.into_iter().skip(skip).collect()
+    };
+    let uid_set = if selected.len() == 1 {
+        format!("{}", selected[0])
+    } else {
+        format!("{}:{}", selected[0], selected[selected.len() - 1])
+    };
+
+    let stream = session
+        .uid_fetch(
+            &uid_set,
+            "(FLAGS UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+        )
+        .await
+        .map_err(|e| format!("UID FETCH failed: {e}"))?;
+    let fetched = stream
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|e| format!("UID FETCH stream: {e}"))?;
+
+    let mut headers = Vec::with_capacity(fetched.len());
+    for fetch in &fetched {
+        let Some(uid) = fetch.uid else { continue };
+        let (subject, from_name, from_addr, message_id) = match fetch.header() {
+            Some(bytes) => match mail_parser::MessageParser::new().parse(bytes) {
+                Some(parsed) => {
+                    let sender = parsed.from().and_then(|from| from.first());
+                    (
+                        parsed
+                            .subject()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "(no subject)".to_string()),
+                        sender.and_then(|m| m.name()).map(|s| s.to_string()),
+                        sender.and_then(|m| m.address()).map(|s| s.to_string()),
+                        parsed.message_id().map(|s| s.to_string()),
+                    )
+                }
+                None => ("(unparsable headers)".to_string(), None, None, None),
+            },
+            None => ("(no headers)".to_string(), None, None, None),
+        };
+        let flags_debug = format!("{:?}", fetch.flags().collect::<Vec<_>>());
+        let internal = fetch.internal_date();
+        headers.push(FetchedHeader {
+            uid,
+            subject,
+            from_name,
+            from_addr,
+            message_id,
+            date: internal.map(|d| d.to_rfc3339()),
+            timestamp: internal.map(|d| d.timestamp()),
+            unread: !flags_debug.contains("Seen"),
+        });
+    }
+
+    let _ = session.logout().await;
+    Ok((uid_validity, exists, headers))
+}
+
+/// Syncs every account's INBOX delta into the local cache. Per-account
+/// failures are collected in `errors` and never block other accounts.
+#[tauri::command]
+async fn sync_all_accounts(
+    db: tauri::State<'_, DbState>,
+    limit: Option<u32>,
+) -> Result<SyncAllResult, String> {
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let accounts = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        ensure_seed_gmail_account(&conn)?;
+        list_accounts_from(&conn)?
+    };
+
+    let mut synced = Vec::new();
+    let mut errors = Vec::new();
+
+    for account in &accounts {
+        let secret = match get_secret(account.id) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(AccountFetchError {
+                    account_id: account.id,
+                    email: account.email.clone(),
+                    message: e,
+                });
+                continue;
+            }
+        };
+
+        let last_uid = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            match get_mailbox_state(&conn, account.id) {
+                Ok(Some((_, _, last))) => last,
+                Ok(None) => 0,
+                Err(e) => {
+                    errors.push(AccountFetchError {
+                        account_id: account.id,
+                        email: account.email.clone(),
+                        message: e,
+                    });
+                    continue;
+                }
+            }
+        };
+
+        // Per-account timeout: a stalled connection must not hang the whole
+        // sync (and the UI's Refresh) forever.
+        let timeout_result = tokio::time::timeout(
+            Duration::from_secs(45),
+            sync_account_headers(account, &secret, last_uid, limit),
+        )
+        .await;
+        match timeout_result {
+            Ok(Ok((uid_validity, exists, headers))) => {
+                let fetched_count = headers.len();
+                let conn = db.conn.lock().map_err(|e| e.to_string())?;
+                match apply_sync_to_cache(&conn, account, uid_validity, exists, &headers) {
+                    Ok((_, new_last_uid)) => synced.push(AccountSyncStatus {
+                        account_id: account.id,
+                        email: account.email.clone(),
+                        fetched: fetched_count,
+                        last_uid: new_last_uid,
+                    }),
+                    Err(e) => errors.push(AccountFetchError {
+                        account_id: account.id,
+                        email: account.email.clone(),
+                        message: e,
+                    }),
+                }
+            }
+            Ok(Err(e)) => errors.push(AccountFetchError {
+                account_id: account.id,
+                email: account.email.clone(),
+                message: e,
+            }),
+            Err(_) => errors.push(AccountFetchError {
+                account_id: account.id,
+                email: account.email.clone(),
+                message: "Sync timed out after 45 seconds (connection stalled).".to_string(),
+            }),
+        }
+    }
+
+    Ok(SyncAllResult { synced, errors })
+}
+
+// --- Phase 4: read (body on demand), attachments, mark read, SMTP send ------
+
+#[derive(Debug, Clone)]
+struct CachedMessage {
+    id: i64,
+    account_id: i64,
+    mailbox_name: String,
+    uid: i64,
+    subject: String,
+    from_name: Option<String>,
+    from_addr: Option<String>,
+    to_addrs: Option<String>,
+    date: Option<String>,
+    timestamp: Option<i64>,
+    message_id_header: Option<String>,
+    body_text: Option<String>,
+    body_html: Option<String>,
+    snippet: Option<String>,
+    is_read: bool,
+    has_attachments: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentInfo {
+    index: usize,
+    filename: String,
+    size: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageDetail {
+    id: i64,
+    account_id: i64,
+    provider: String,
+    email: String,
+    color: String,
+    uid: Option<u32>,
+    subject: String,
+    from_name: Option<String>,
+    from_addr: Option<String>,
+    to_addrs: Option<String>,
+    date: Option<String>,
+    timestamp: Option<i64>,
+    is_read: bool,
+    message_id_header: Option<String>,
+    body_text: Option<String>,
+    body_html: Option<String>,
+    snippet: Option<String>,
+    attachments: Vec<AttachmentInfo>,
+}
+
+struct ParsedAttachment {
+    filename: String,
+    bytes: Vec<u8>,
+}
+
+struct ParsedFull {
+    body_text: Option<String>,
+    body_html: Option<String>,
+    snippet: Option<String>,
+    attachments: Vec<ParsedAttachment>,
+}
+
+fn make_snippet(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= 160 {
+        joined
+    } else {
+        let mut s: String = joined.chars().take(160).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn parse_full_message(raw: &[u8]) -> Result<ParsedFull, String> {
+    use base64::Engine as _;
+
+    let parsed = mail_parser::MessageParser::new()
+        .parse(raw)
+        .ok_or_else(|| "could not parse message".to_string())?;
+    let body_text = parsed.body_text(0).map(|c| c.into_owned());
+    let mut body_html = parsed.body_html(0).map(|c| c.into_owned());
+    let snippet = body_text.as_deref().map(make_snippet);
+
+    // Inline images (cid: references in HTML) are part of the message body,
+    // not downloadable files: resolve them to data URIs so the HTML renders
+    // completely, and exclude them from the attachments list.
+    if let Some(html) = body_html.as_mut() {
+        for part in parsed.attachments() {
+            if !part.is_inline() {
+                continue;
+            }
+            let Some(cid) = part.content_id() else {
+                continue;
+            };
+            let mime = if part.is_content_type("image", "png") {
+                "image/png"
+            } else if part.is_content_type("image", "jpeg") {
+                "image/jpeg"
+            } else if part.is_content_type("image", "gif") {
+                "image/gif"
+            } else if part.is_content_type("image", "webp") {
+                "image/webp"
+            } else if part.is_content_type("image", "svg+xml") {
+                "image/svg+xml"
+            } else if part.is_content_type("image", "bmp") {
+                "image/bmp"
+            } else {
+                "application/octet-stream"
+            };
+            let data_uri = format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(part.decoded().as_ref())
+            );
+            *html = html.replace(&format!("cid:{cid}"), &data_uri);
+        }
+    }
+
+    let attachments = parsed
+        .attachments()
+        .filter(|p| !p.is_inline())
+        .map(|p| ParsedAttachment {
+            filename: p
+                .attachment_name()
+                .unwrap_or("attachment")
+                .to_string(),
+            bytes: p.decoded().into_owned(),
+        })
+        .collect();
+    Ok(ParsedFull {
+        body_text,
+        body_html,
+        snippet,
+        attachments,
+    })
+}
+
+fn load_account_by_id(db: &DbState, account_id: i64) -> Result<Account, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    conn.query_row(
+        &format!("{ACCOUNT_SELECT} WHERE id = ?1"),
+        rusqlite::params![account_id],
+        account_from_row,
+    )
+    .map_err(|e| format!("account not found: {e}"))
+}
+
+fn load_message_and_account(
+    db: &DbState,
+    message_id: i64,
+) -> Result<(Account, CachedMessage), String> {
+    use rusqlite::OptionalExtension;
+    let (msg, account_id) = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let row = conn
+            .query_row(
+                "SELECT m.id, m.account_id, mb.name, m.uid, m.subject, m.from_name, \
+                 m.from_addr, m.to_addrs, m.date, m.timestamp, m.message_id_header, \
+                 m.body_text, m.body_html, m.snippet, m.is_read, m.has_attachments \
+                 FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE m.id = ?1",
+                rusqlite::params![message_id],
+                |r| {
+                    Ok(CachedMessage {
+                        id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        mailbox_name: r.get(2)?,
+                        uid: r.get(3)?,
+                        subject: r.get(4)?,
+                        from_name: r.get(5)?,
+                        from_addr: r.get(6)?,
+                        to_addrs: r.get(7)?,
+                        date: r.get(8)?,
+                        timestamp: r.get(9)?,
+                        message_id_header: r.get(10)?,
+                        body_text: r.get(11)?,
+                        body_html: r.get(12)?,
+                        snippet: r.get(13)?,
+                        is_read: r.get::<_, i64>(14)? != 0,
+                        has_attachments: r.get::<_, i64>(15)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("query message: {e}"))?
+            .ok_or_else(|| "message not found in cache (sync first)".to_string())?;
+        let account_id = row.account_id;
+        (row, account_id)
+    };
+    let account = load_account_by_id(db, account_id)?;
+    Ok((account, msg))
+}
+
+/// Fetches the full RFC822 body for one UID; optionally marks it \Seen on the
+/// server (best-effort). Returns (raw bytes, marked_read).
+async fn fetch_raw_message(
+    account: &Account,
+    secret: &str,
+    mailbox_name: &str,
+    uid: i64,
+    mark_read: bool,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut session = account_imap_session(account, secret).await?;
+    session
+        .select(mailbox_name)
+        .await
+        .map_err(|e| format!("SELECT {mailbox_name} failed: {e}"))?;
+
+    let stream = session
+        .uid_fetch(uid.to_string(), "(FLAGS BODY.PEEK[])")
+        .await
+        .map_err(|e| format!("UID FETCH body failed: {e}"))?;
+    let fetched: Vec<_> = stream
+        .try_collect()
+        .await
+        .map_err(|e| format!("UID FETCH body stream: {e}"))?;
+    let first = fetched
+        .first()
+        .ok_or_else(|| "message no longer exists on the server".to_string())?;
+    let raw = first
+        .body()
+        .ok_or_else(|| "server returned no message body".to_string())?
+        .to_vec();
+
+    let mut marked = false;
+    if mark_read {
+        if let Ok(s) = session.uid_store(uid.to_string(), "+FLAGS.SILENT (\\Seen)").await {
+            let _ = s.try_collect::<Vec<_>>().await;
+            marked = true;
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok((raw, marked))
+}
+
+fn build_detail(
+    account: &Account,
+    msg: &CachedMessage,
+    body_text: Option<String>,
+    body_html: Option<String>,
+    snippet: Option<String>,
+    is_read: bool,
+    attachments: Vec<AttachmentInfo>,
+) -> MessageDetail {
+    MessageDetail {
+        id: msg.id,
+        account_id: account.id,
+        provider: account.provider.clone(),
+        email: account.email.clone(),
+        color: account.color.clone(),
+        uid: u32::try_from(msg.uid).ok(),
+        subject: msg.subject.clone(),
+        from_name: msg.from_name.clone(),
+        from_addr: msg.from_addr.clone(),
+        to_addrs: msg.to_addrs.clone(),
+        date: msg.date.clone(),
+        timestamp: msg.timestamp,
+        is_read,
+        message_id_header: msg.message_id_header.clone(),
+        body_text,
+        body_html,
+        snippet,
+        attachments,
+    }
+}
+
+/// Opens a message: returns the cached body when available (and no
+/// attachments to list), otherwise fetches BODY.PEEK[] from the server,
+/// caches text/html/snippet, marks the message read, and lists attachments.
+#[tauri::command]
+async fn fetch_message_detail(
+    db: tauri::State<'_, DbState>,
+    message_id: i64,
+) -> Result<MessageDetail, String> {
+    let (account, msg) = load_message_and_account(&db, message_id)?;
+
+    if (msg.body_text.is_some() || msg.body_html.is_some()) && !msg.has_attachments {
+        return Ok(build_detail(
+            &account,
+            &msg,
+            msg.body_text.clone(),
+            msg.body_html.clone(),
+            msg.snippet.clone(),
+            msg.is_read,
+            Vec::new(),
+        ));
+    }
+
+    let secret = get_secret(account.id)?;
+    let (raw, marked) = fetch_raw_message(&account, &secret, &msg.mailbox_name, msg.uid, true).await?;
+    let parsed = parse_full_message(&raw)?;
+    let has_attachments = !parsed.attachments.is_empty();
+
+    {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE messages SET body_text = ?1, body_html = ?2, snippet = ?3, \
+             has_attachments = ?4, is_read = CASE WHEN ?5 THEN 1 ELSE is_read END WHERE id = ?6",
+            rusqlite::params![
+                parsed.body_text,
+                parsed.body_html,
+                parsed.snippet,
+                has_attachments as i64,
+                marked as i64,
+                msg.id,
+            ],
+        )
+        .map_err(|e| format!("caching message body: {e}"))?;
+    }
+
+    let attachments = parsed
+        .attachments
+        .iter()
+        .enumerate()
+        .map(|(index, a)| AttachmentInfo {
+            index,
+            filename: a.filename.clone(),
+            size: a.bytes.len(),
+        })
+        .collect();
+    Ok(build_detail(
+        &account,
+        &msg,
+        parsed.body_text,
+        parsed.body_html,
+        parsed.snippet,
+        msg.is_read || marked,
+        attachments,
+    ))
+}
+
+/// Sets the \Seen flag on the server and in the local cache.
+#[tauri::command]
+async fn set_message_read(
+    db: tauri::State<'_, DbState>,
+    message_id: i64,
+    is_read: bool,
+) -> Result<(), String> {
+    let (account, msg) = load_message_and_account(&db, message_id)?;
+    let secret = get_secret(account.id)?;
+    let mut session = account_imap_session(&account, &secret).await?;
+    session
+        .select(&msg.mailbox_name)
+        .await
+        .map_err(|e| format!("SELECT {} failed: {e}", msg.mailbox_name))?;
+    let query = if is_read {
+        "+FLAGS.SILENT (\\Seen)"
+    } else {
+        "-FLAGS.SILENT (\\Seen)"
+    };
+    let stream = session
+        .uid_store(msg.uid.to_string(), query)
+        .await
+        .map_err(|e| format!("UID STORE failed: {e}"))?;
+    let _ = stream
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|e| format!("UID STORE stream: {e}"))?;
+    let _ = session.logout().await;
+
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE messages SET is_read = ?1 WHERE id = ?2",
+        rusqlite::params![is_read as i64, msg.id],
+    )
+    .map_err(|e| format!("updating cached read flag: {e}"))?;
+    Ok(())
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() {
+        "attachment".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Saves one attachment (by index from the detail view) into the user's
+/// Downloads folder, de-duplicating the filename if needed. Returns the path.
+#[tauri::command]
+async fn save_attachment(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, DbState>,
+    message_id: i64,
+    attachment_index: usize,
+) -> Result<String, String> {
+    use tauri::Manager as _;
+    let (account, msg) = load_message_and_account(&db, message_id)?;
+    let secret = get_secret(account.id)?;
+    let (raw, _) =
+        fetch_raw_message(&account, &secret, &msg.mailbox_name, msg.uid, false).await?;
+    let parsed = parse_full_message(&raw)?;
+    let att = parsed
+        .attachments
+        .get(attachment_index)
+        .ok_or_else(|| "attachment not found".to_string())?;
+
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("Downloads folder: {e}"))?;
+    let filename = sanitize_filename(&att.filename);
+    let mut dest = dir.join(&filename);
+    if dest.exists() {
+        let stem = dest
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".to_string());
+        let ext = dest
+            .extension()
+            .map(|s| format!(".{}", s.to_string_lossy()))
+            .unwrap_or_default();
+        let mut n = 1;
+        loop {
+            let candidate = dir.join(format!("{stem} ({n}){ext}"));
+            if !candidate.exists() {
+                dest = candidate;
+                break;
+            }
+            n += 1;
+        }
+    }
+    std::fs::write(&dest, &att.bytes)
+        .map_err(|e| format!("saving attachment to {}: {e}", dest.display()))?;
+    Ok(dest.display().to_string())
+}
+
+/// Sends a (plain-text) email from one account via SMTP:
+/// PLAIN/LOGIN + password for password accounts, XOAUTH2 + access token
+/// (refreshed from the keychain-stored refresh token) for Gmail OAuth.
+#[tauri::command]
+async fn send_email(
+    db: tauri::State<'_, DbState>,
+    account_id: i64,
+    to: String,
+    subject: String,
+    body: String,
+) -> Result<String, String> {
+    use lettre::{AsyncTransport, AsyncSmtpTransport, Tokio1Executor};
+
+    let account = load_account_by_id(&db, account_id)?;
+    let secret = get_secret(account.id)?;
+
+    let (credentials, mechanisms) = if account.auth_type == "oauth2" {
+        let cfg = load_gmail_config()?;
+        let token = post_token(&[
+            ("client_id", &cfg.client_id),
+            ("client_secret", &cfg.client_secret),
+            ("refresh_token", &secret),
+            ("grant_type", "refresh_token"),
+        ])
+        .await
+        .map_err(|e| format!("refreshing Google access token for SMTP: {e}"))?;
+        (
+            lettre::transport::smtp::authentication::Credentials::new(
+                account.smtp_username.clone(),
+                token.access_token,
+            ),
+            vec![lettre::transport::smtp::authentication::Mechanism::Xoauth2],
+        )
+    } else {
+        (
+            lettre::transport::smtp::authentication::Credentials::new(
+                account.smtp_username.clone(),
+                secret,
+            ),
+            vec![
+                lettre::transport::smtp::authentication::Mechanism::Plain,
+                lettre::transport::smtp::authentication::Mechanism::Login,
+            ],
+        )
+    };
+
+    let port = u16::try_from(account.smtp_port)
+        .map_err(|_| format!("invalid SMTP port {}", account.smtp_port))?;
+    let builder = match account.smtp_security.as_str() {
+        "implicit-tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host)
+            .map_err(|e| format!("SMTP relay setup: {e}"))?
+            .port(port),
+        "starttls" => {
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&account.smtp_host)
+                .map_err(|e| format!("SMTP STARTTLS setup: {e}"))?
+                .port(port)
+        }
+        other => return Err(format!("unsupported SMTP security mode '{other}'")),
+    };
+    let transport = builder.credentials(credentials).authentication(mechanisms).build();
+
+    let from: lettre::address::Address = account
+        .email
+        .parse()
+        .map_err(|e| format!("invalid account address {}: {e}", account.email))?;
+    let to_addr: lettre::address::Address = to
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid recipient '{}': {e}", to.trim()))?;
+    let email = lettre::Message::builder()
+        .from(from.into())
+        .to(to_addr.into())
+        .subject(subject)
+        .body(body)
+        .map_err(|e| format!("building message: {e}"))?;
+
+    tokio::time::timeout(Duration::from_secs(45), transport.send(email))
+        .await
+        .map_err(|_| "SMTP send timed out after 45 seconds.".to_string())?
+        .map_err(|e| format!("SMTP send failed: {e}"))?;
+    transport.shutdown().await;
+
+    Ok(format!("Message sent to {}", to.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bundled_sqlite_has_fts5() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE messages_fts USING fts5(subject, body);
+             INSERT INTO messages_fts (subject, body) VALUES ('hello world', 'a body');",
+        )
+        .expect("create + insert into fts5 table (bundled SQLite must include FTS5)");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'hello'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("fts5 MATCH query");
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn cache_upsert_dedupes_and_uidvalidity_resets() {
+        use super::{apply_sync_to_cache, Account, FetchedHeader, ACCOUNTS_SCHEMA};
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
+        conn.execute_batch(ACCOUNTS_SCHEMA).expect("create schema");
+
+        let account = Account {
+            id: 7,
+            provider: "gmail".into(),
+            email: "a@example.com".into(),
+            display_name: String::new(),
+            imap_host: "imap.gmail.com".into(),
+            imap_port: 993,
+            imap_security: "implicit-tls".into(),
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_port: 587,
+            smtp_security: "starttls".into(),
+            imap_username: "a@example.com".into(),
+            smtp_username: "a@example.com".into(),
+            preset_variant: "gmail".into(),
+            auth_type: "oauth2".into(),
+            color: "#EA4335".into(),
+        };
+        let header = |uid: u32| FetchedHeader {
+            uid,
+            subject: format!("Subject {uid}"),
+            from_name: Some("Sender".into()),
+            from_addr: Some("sender@example.com".into()),
+            message_id: Some(format!("m{uid}@example.com")),
+            date: None,
+            timestamp: Some(uid as i64),
+            unread: true,
+        };
+        let count = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // First sync: 2 new messages, last_uid advances to 11.
+        let (fetched, last) =
+            apply_sync_to_cache(&conn, &account, Some(111), 2, &[header(10), header(11)])
+                .expect("apply first sync");
+        assert_eq!((fetched, last), (2, 11));
+        assert_eq!(count(&conn), 2);
+
+        // Re-applying the same UIDs dedupes (upsert), last_uid unchanged.
+        let (fetched, last) =
+            apply_sync_to_cache(&conn, &account, Some(111), 2, &[header(10), header(11)])
+                .expect("apply duplicate sync");
+        assert_eq!((fetched, last), (2, 11));
+        assert_eq!(count(&conn), 2);
+
+        // Incremental: one newer UID.
+        let (fetched, last) =
+            apply_sync_to_cache(&conn, &account, Some(111), 3, &[header(12)])
+                .expect("apply incremental sync");
+        assert_eq!((fetched, last), (1, 12));
+        assert_eq!(count(&conn), 3);
+
+        // UIDVALIDITY change resets the mailbox cache.
+        let (fetched, last) =
+            apply_sync_to_cache(&conn, &account, Some(222), 1, &[header(20)])
+                .expect("apply after uidvalidity reset");
+        assert_eq!((fetched, last), (1, 20));
+        assert_eq!(count(&conn), 1);
+    }
+
+    #[test]
+    fn snippet_collapses_whitespace_and_truncates() {
+        use super::make_snippet;
+        assert_eq!(make_snippet("  hello \n\t world  "), "hello world");
+        let long = "word ".repeat(100);
+        let s = make_snippet(&long);
+        assert!(s.ends_with('…'));
+        assert!(s.chars().count() <= 161);
+    }
+
+    #[test]
+    fn inline_images_resolve_to_data_uris_and_are_not_listed_as_attachments() {
+        use super::parse_full_message;
+
+        let raw = concat!(
+            "From: a@example.com\r\n",
+            "To: b@example.com\r\n",
+            "Subject: T\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"B\"\r\n",
+            "\r\n",
+            "--B\r\n",
+            "Content-Type: multipart/related; boundary=\"R\"\r\n",
+            "\r\n",
+            "--R\r\n",
+            "Content-Type: text/html\r\n",
+            "\r\n",
+            "<p>Hi <img src=\"cid:img1\"></p>\r\n",
+            "--R\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-ID: <img1>\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--R--\r\n",
+            "--B\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"notes.txt\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "aGVsbG8=\r\n",
+            "--B--\r\n",
+        );
+
+        let parsed = parse_full_message(raw.as_bytes()).expect("parse full message");
+        let html = parsed.body_html.expect("html body");
+        assert!(
+            html.contains("data:image/png;base64,iVBORw0KGgo="),
+            "cid image should be inlined as a data URI, got: {html}"
+        );
+        assert!(!html.contains("cid:img1"));
+        assert_eq!(parsed.attachments.len(), 1, "only the real file attachment is listed");
+        assert_eq!(parsed.attachments[0].filename, "notes.txt");
+        assert_eq!(parsed.attachments[0].bytes, b"hello");
+    }
+}
+
+// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            use tauri::Manager as _;
+            let dir = app.path().app_data_dir().expect("app data dir");
+            std::fs::create_dir_all(&dir).expect("create app data dir");
+            let conn = rusqlite::Connection::open(dir.join("one-mail.db"))
+                .expect("open one-mail.db");
+            conn.execute_batch(ACCOUNTS_SCHEMA).expect("create accounts schema");
+            app.manage(DbState {
+                conn: Mutex::new(conn),
+            });
+            Ok(())
+        })
+        .manage(AppState {
+            pending: Mutex::new(None),
+            cancel: Mutex::new(None),
+        })
+        .invoke_handler(tauri::generate_handler![
+            fetch_gmail_headers,
+            begin_google_sign_in,
+            complete_google_sign_in,
+            cancel_google_sign_in,
+            get_system_text_scale,
+            google_auth_status,
+            list_provider_presets,
+            list_accounts,
+            add_account,
+            delete_account,
+            test_connection_draft,
+            test_connection_account,
+            fetch_all_headers,
+            get_cached_messages,
+            sync_all_accounts,
+            fetch_message_detail,
+            set_message_read,
+            save_attachment,
+            send_email
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
