@@ -765,8 +765,26 @@ function App() {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
-    void listen("mail-changed", () => {
-      void syncRef.current({ silent: true });
+    void listen("mail-changed", async (event) => {
+      // The watcher syncs the delta on its IDLE session *before* emitting,
+      // so the cache is already current — reload from it immediately.
+      // A background targeted network sync follows as a correctness net
+      // (and covers the polling-fallback watcher, which emits without
+      // syncing). Full silent sync on any failure.
+      const accountId =
+        typeof event.payload === "number" ? event.payload : null;
+      try {
+        if (accountId !== null) {
+          await Promise.all([reloadMessages(), loadUnreadCounts()]);
+          void invoke("sync_account_inbox", { accountId })
+            .then(() => Promise.all([reloadMessages(), loadUnreadCounts()]))
+            .catch(() => {});
+          return;
+        }
+        throw new Error("missing account id in mail-changed payload");
+      } catch {
+        void syncRef.current({ silent: true });
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -775,6 +793,17 @@ function App() {
       cancelled = true;
       unlisten?.();
     };
+  }, []);
+
+  // Polling safety net (the plan's IDLE fallback): if IDLE silently fails
+  // on some server/session, mail still arrives within ~2 minutes instead
+  // of only on manual Refresh. Silent sync = no spinner/status flash;
+  // concurrent runs are deduped by the in-flight guard.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void syncRef.current({ silent: true });
+    }, 120_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   // Startup/actions: show cache instantly, then sync in the background.

@@ -1953,11 +1953,17 @@ async fn sync_folders_with_session(
     account: &Account,
     last_uids: &std::collections::HashMap<String, (Option<i64>, i64)>,
     cached_uids: &std::collections::HashMap<String, std::collections::HashSet<u32>>,
+    only_folder: Option<&str>,
     limit: u32,
 ) -> Result<Vec<FolderSyncData>, String> {
     let mut out: Vec<FolderSyncData> = Vec::new();
 
     'folders: for (logical, candidates) in folder_candidates(&account.provider) {
+        if let Some(only) = only_folder {
+            if logical != only {
+                continue;
+            }
+        }
         let mut selected: Option<(String, async_imap::types::Mailbox)> = None;
         for cand in &candidates {
             match session.select(*cand).await {
@@ -2197,6 +2203,7 @@ async fn sync_all_accounts(
                 account,
                 &last_uids,
                 &cached_uids,
+                None,
                 limit,
             )
             .await;
@@ -2268,6 +2275,70 @@ async fn sync_all_accounts(
 }
 
 // --- Phase 4: read (body on demand), attachments, mark read, SMTP send ------
+
+/// Fast path for IDLE pushes: sync only one account's INBOX delta (instead
+/// of every account × every folder), so new mail lands in seconds. Returns
+/// the number of headers fetched.
+#[tauri::command]
+async fn sync_account_inbox(
+    db: tauri::State<'_, DbState>,
+    account_id: i64,
+    limit: Option<u32>,
+) -> Result<usize, String> {
+    let account = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            &format!("{ACCOUNT_SELECT} WHERE id = ?1"),
+            rusqlite::params![account_id],
+            account_from_row,
+        )
+        .map_err(|e| format!("account not found: {e}"))?
+    };
+    let secret = get_secret(account.id)?;
+    let (last_uids, cached_uids) = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        (
+            get_all_mailbox_states(&conn, account.id)?,
+            get_all_cached_uids(&conn, account.id)?,
+        )
+    };
+    let limit = limit.unwrap_or(50);
+    let sync_future = async {
+        let mut session = account_imap_session(&account, &secret).await?;
+        let folders = sync_folders_with_session(
+            &mut session,
+            &account,
+            &last_uids,
+            &cached_uids,
+            Some("inbox"),
+            limit,
+        )
+        .await;
+        let _ = session.logout().await;
+        folders
+    };
+    let folder_datas =
+        match tokio::time::timeout(Duration::from_secs(45), sync_future).await {
+            Ok(Ok(datas)) => datas,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("Inbox sync timed out after 45 seconds.".to_string()),
+        };
+    let fetched_total: usize = folder_datas.iter().map(|f| f.headers.len()).sum();
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    for data in &folder_datas {
+        apply_sync_to_cache(
+            &conn,
+            &account,
+            &data.mailbox_name,
+            &data.folder,
+            data.uid_validity,
+            data.exists,
+            &data.headers,
+            data.flagged_uids.as_ref(),
+        )?;
+    }
+    Ok(fetched_total)
+}
 
 #[derive(Debug, Clone)]
 struct CachedMessage {
@@ -2695,6 +2766,49 @@ async fn set_message_flagged(
 // without the IDLE capability fall back to a 60-second NOOP poll that emits
 // the same event.
 
+/// INBOX delta sync on an already-authenticated session (the IDLE watcher
+/// reuses its session instead of doing a fresh login + token refresh,
+/// which is where most of the push-to-visible latency otherwise goes).
+async fn sync_inbox_with_session(
+    app: &tauri::AppHandle,
+    account: &Account,
+    session: &mut async_imap::Session<TlsStream>,
+) -> Result<usize, String> {
+    use tauri::Manager as _;
+    let db = app.state::<DbState>();
+    let (last_uids, cached_uids) = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        (
+            get_all_mailbox_states(&conn, account.id)?,
+            get_all_cached_uids(&conn, account.id)?,
+        )
+    };
+    let datas = sync_folders_with_session(
+        session,
+        account,
+        &last_uids,
+        &cached_uids,
+        Some("inbox"),
+        50,
+    )
+    .await?;
+    let fetched: usize = datas.iter().map(|d| d.headers.len()).sum();
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    for data in &datas {
+        apply_sync_to_cache(
+            &conn,
+            account,
+            &data.mailbox_name,
+            &data.folder,
+            data.uid_validity,
+            data.exists,
+            &data.headers,
+            data.flagged_uids.as_ref(),
+        )?;
+    }
+    Ok(fetched)
+}
+
 async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<(), String> {
     use async_imap::extensions::idle::IdleResponse;
     use tauri::Emitter as _;
@@ -2711,6 +2825,7 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
         .await
         .map_err(|e| format!("CAPABILITY failed: {e}"))?;
     if !caps.has_str("IDLE") {
+        eprintln!("[idle] account {} has no IDLE capability — polling fallback", account.id);
         // Polling fallback: keep the session warm with NOOP and tell the UI
         // to re-check its (cheap, UIDNEXT-gated) delta sync every minute.
         loop {
@@ -2728,13 +2843,15 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
         .init()
         .await
         .map_err(|e| format!("IDLE init failed: {e}"))?;
+    eprintln!("[idle] account {} IDLE active on INBOX", account.id);
     let outcome = {
         let (fut, _interrupt) = handle.wait_with_timeout(Duration::from_secs(25 * 60));
         fut.await
     };
+    let mut new_data = false;
     match outcome {
         Ok(IdleResponse::NewData(_)) => {
-            let _ = app.emit("mail-changed", account.id);
+            new_data = true;
         }
         Ok(_) => {}
         Err(e) => return Err(format!("IDLE wait failed: {e}")),
@@ -2743,6 +2860,16 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
         .done()
         .await
         .map_err(|e| format!("IDLE DONE failed: {e}"))?;
+    if new_data {
+        // Sync the delta on this very session (no re-login), then tell the
+        // UI — by emit time the cache already holds the new mail.
+        match sync_inbox_with_session(app, account, &mut session).await {
+            Ok(n) => eprintln!("[idle] account {} synced {n} on existing session", account.id),
+            Err(e) => eprintln!("[idle] account {} session sync failed: {e}", account.id),
+        }
+        eprintln!("[idle] account {} new data — emitting mail-changed", account.id);
+        let _ = app.emit("mail-changed", account.id);
+    }
     let _ = session.logout().await;
     Ok(())
 }
@@ -2768,7 +2895,9 @@ async fn watch_account(app: tauri::AppHandle, account: Account) {
         if !still_exists {
             break;
         }
-        let _ = watch_once_idle(&app, &account).await;
+        if let Err(e) = watch_once_idle(&app, &account).await {
+            eprintln!("[idle] account {} watch error: {e}", account.id);
+        }
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
 }
@@ -3829,6 +3958,7 @@ pub fn run() {
             get_unread_counts,
             search_messages,
             sync_all_accounts,
+            sync_account_inbox,
             fetch_message_detail,
             set_message_read,
             set_message_flagged,
