@@ -3110,6 +3110,61 @@ async fn sync_inbox_with_session(
     Ok(fetched)
 }
 
+/// Desktop notification for newly synced mail — backend-driven so it works
+/// while the window is minimized/asleep. Skipped when the window is focused
+/// (the list update + badge already say it all). Body shows the newest
+/// message's sender/subject from the cache.
+fn notify_new_mail(app: &tauri::AppHandle, account: &Account, fetched: usize) {
+    use tauri::Manager as _;
+    use tauri_plugin_notification::NotificationExt as _;
+    if fetched == 0 {
+        return;
+    }
+    let focused = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    if focused {
+        return;
+    }
+
+    let newest: Option<(String, String)> = {
+        let db = app.state::<DbState>();
+        let conn = db.conn.lock().ok();
+        conn.and_then(|c| {
+            c.query_row(
+                "SELECT COALESCE(NULLIF(m.from_name, ''), m.from_addr, 'Unknown sender'), \
+                 m.subject FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+                 WHERE m.account_id = ?1 AND mb.folder = 'inbox' \
+                 ORDER BY (m.timestamp IS NULL) ASC, m.timestamp DESC, m.id DESC LIMIT 1",
+                rusqlite::params![account.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+        })
+    };
+
+    let notification = app.notification().builder();
+    let notification = if fetched == 1 {
+        match &newest {
+            Some((sender, subject)) => notification
+                .title(format!("New mail — {sender}"))
+                .body(subject.clone()),
+            None => notification.title("New mail").body("1 new message"),
+        }
+    } else {
+        match &newest {
+            Some((sender, subject)) => notification
+                .title(format!("{fetched} new messages"))
+                .body(format!("Latest: {sender} — {subject}")),
+            None => notification
+                .title(format!("{fetched} new messages"))
+                .body(account.email.clone()),
+        }
+    };
+    let _ = notification.show();
+}
+
 async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<(), String> {
     use async_imap::extensions::idle::IdleResponse;
     use tauri::Emitter as _;
@@ -3132,8 +3187,9 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
         // the badge, then tell the UI.
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            if let Err(e) = sync_inbox_with_session(app, account, &mut session).await {
-                eprintln!("[idle] account {} poll sync failed: {e}", account.id);
+            match sync_inbox_with_session(app, account, &mut session).await {
+                Ok(n) => notify_new_mail(app, account, n),
+                Err(e) => eprintln!("[idle] account {} poll sync failed: {e}", account.id),
             }
             refresh_badge_from_cache(app);
             let _ = app.emit("mail-changed", account.id);
@@ -3166,7 +3222,10 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
         // Sync the delta on this very session (no re-login), then tell the
         // UI — by emit time the cache already holds the new mail.
         match sync_inbox_with_session(app, account, &mut session).await {
-            Ok(n) => eprintln!("[idle] account {} synced {n} on existing session", account.id),
+            Ok(n) => {
+                eprintln!("[idle] account {} synced {n} on existing session", account.id);
+                notify_new_mail(app, account, n);
+            }
             Err(e) => eprintln!("[idle] account {} session sync failed: {e}", account.id),
         }
         // Badge from the backend: correct even if the webview is asleep.
@@ -4211,12 +4270,148 @@ fn disable_power_throttling() {
     }
 }
 
+/// Windows toast identity: unpackaged apps only get their name/icon in
+/// notifications when a Start Menu shortcut carrying our AppUserModelID
+/// exists (otherwise notify-rust falls back to a PowerShell-attributed
+/// toast). Sets the process AUMID and ensures that shortcut (creating it,
+/// or stamping the AUMID onto an existing One Mail link).
+#[cfg(windows)]
+fn ensure_notification_identity() {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    // PKEY_AppUserModel_ID (fmtid 9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3, pid 5)
+    let app_id_key = windows::Win32::Foundation::PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink};
+    use windows::core::Interface as _;
+
+    const APP_ID: &str = "com.local.onemail";
+
+    // Registry AUMID registration (the toast crate's unpackaged-app
+    // pattern): HKCU\SOFTWARE\Classes\AppUserModelId\<id> with
+    // DisplayName/IconUri gives installed builds the right toast name+icon.
+    unsafe {
+        use windows::Win32::System::Registry::*;
+        let subkey: Vec<u16> = r"SOFTWARE\Classes\AppUserModelId\com.local.onemail"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut hk = HKEY::default();
+        if RegCreateKeyW(
+            HKEY_CURRENT_USER,
+            windows::core::PCWSTR(subkey.as_ptr()),
+            &mut hk,
+        )
+        .is_ok()
+        {
+            let set_sz = |name: &str, value: &str| unsafe {
+                let wide: Vec<u16> = value.encode_utf16().chain([0]).collect();
+                let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+                let name_wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                let _ = RegSetValueExW(
+                    hk,
+                    windows::core::PCWSTR(name_wide.as_ptr()),
+                    None,
+                    REG_SZ,
+                    Some(&bytes),
+                );
+            };
+            set_sz("DisplayName", "One Mail");
+            if let Ok(exe) = std::env::current_exe() {
+                set_sz("IconUri", &exe.to_string_lossy());
+            }
+            set_sz("IconBackgroundColor", "0");
+            let _ = RegCloseKey(hk);
+        }
+    }
+
+    unsafe {
+        let mut wide_app_id: Vec<u16> = APP_ID.encode_utf16().chain([0]).collect();
+        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide_app_id.as_ptr()));
+
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return;
+        };
+        let programs = std::path::Path::new(&appdata)
+            .join(r"Microsoft\Windows\Start Menu\Programs");
+        if std::fs::create_dir_all(&programs).is_err() {
+            return;
+        }
+        let shortcut_path = programs.join("One Mail.lnk");
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+        let work = (|| -> windows::core::Result<()> {
+            let link: IShellLinkW = windows::Win32::System::Com::CoCreateInstance(
+                &ShellLink,
+                None,
+                windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+            )?;
+            let path_wide: Vec<u16> =
+                shortcut_path.to_string_lossy().encode_utf16().chain([0]).collect();
+            let persist: windows::Win32::System::Com::IPersistFile = link.cast()?;
+            if shortcut_path.exists() {
+                persist.Load(
+                    PCWSTR(path_wide.as_ptr()),
+                    windows::Win32::System::Com::STGM_READWRITE,
+                )?;
+            } else {
+                let exe_str = exe.to_string_lossy().into_owned();
+                link.SetPath(&windows::core::BSTR::from(exe_str.clone()))?;
+                link.SetIconLocation(&windows::core::BSTR::from(exe_str), 0)?;
+                link.SetDescription(&windows::core::BSTR::from("One Mail"))?;
+            }
+            let store: IPropertyStore = link.cast()?;
+            let mut pv = PROPVARIANT::default();
+            let mut inner = windows::Win32::System::Com::StructuredStorage::PROPVARIANT_0_0::default();
+            inner.vt = VT_LPWSTR;
+            // PROPVARIANT drop calls PropVariantClear, which frees the
+            // VT_LPWSTR pointer with CoTaskMemFree — so the string MUST be
+            // CoTaskMem-allocated (pointing it at a Rust Vec corrupts the heap).
+            let mem = windows::Win32::System::Com::CoTaskMemAlloc(
+                wide_app_id.len() * core::mem::size_of::<u16>(),
+            ) as *mut u16;
+            if mem.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
+            std::ptr::copy_nonoverlapping(wide_app_id.as_ptr(), mem, wide_app_id.len());
+            std::ptr::write(
+                &mut inner.Anonymous.pwszVal,
+                windows::core::PWSTR(mem),
+            );
+            std::ptr::write(
+                &mut pv.Anonymous,
+                windows::Win32::System::Com::StructuredStorage::PROPVARIANT_0 {
+                    Anonymous: core::mem::ManuallyDrop::new(inner),
+                },
+            );
+            store.SetValue(&app_id_key, &pv)?;
+            persist.Save(PCWSTR(path_wide.as_ptr()), true)?;
+            Ok(())
+        })();
+        let _ = work;
+        windows::Win32::System::Com::CoUninitialize();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(windows)]
     disable_power_throttling();
+    #[cfg(windows)]
+    ensure_notification_identity();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             use tauri::Manager as _;
             let dir = app.path().app_data_dir().expect("app data dir");

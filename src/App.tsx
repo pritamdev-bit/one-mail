@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import {
+  isPermissionGranted,
+  requestPermission,
+} from "@tauri-apps/plugin-notification";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { marked } from "marked";
 import "./App.css";
@@ -840,6 +844,20 @@ function App() {
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  // Desktop notifications (backend-shown on new mail): ensure permission
+  // once at startup — required on macOS, a no-op granted on Windows/Linux.
+  useEffect(() => {
+    void (async () => {
+      try {
+        if (!(await isPermissionGranted())) {
+          await requestPermission();
+        }
+      } catch {
+        // Notifications are best-effort; mail still syncs without them.
+      }
+    })();
+  }, []);
 
   // Follow the OS preferred text size (Windows TextScaleFactor / GNOME
   // text-scaling-factor) while keeping IBM Plex Mono: CSS rem sizes scale
