@@ -134,6 +134,8 @@ const SETUP_STEPS: Record<string, string> = {
     "Yahoo: Account Security page → “Create app password” under External connections (not available for all accounts), then use that generated password here.",
   icloud:
     "iCloud: turn on two-factor authentication, then create an app-specific password at account.apple.com → Sign-In and Security → App-Specific Passwords. The IMAP username is derived automatically (name part before “@”).",
+  outlook:
+    "Outlook: first enable IMAP in Outlook.com settings (gear icon → Mail → Forwarding and IMAP → “Let devices and apps use IMAP” ON → Save). Then click “Sign in with Microsoft” below — there is no password to type; basic auth is disabled by Microsoft.",
 };
 
 const PROVIDER_ORDER = ["gmail", "zoho", "outlook", "icloud", "yahoo"];
@@ -536,7 +538,7 @@ function App() {
   }, []);
   const [loading, setLoading] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
-  const [googleSignedIn, setGoogleSignedIn] = useState(false);
+  const [oauthSignedIn, setOauthSignedIn] = useState(false);
 
   const [accountFilter, setAccountFilter] = useState<number | null>(null); // null = all
   const accountFilterRef = useRef<number | null>(null);
@@ -795,6 +797,24 @@ function App() {
     };
   }, []);
 
+  // Window regained focus (backend-emitted; JS timers/handlers sleep while
+  // minimized, but the backend kept syncing — catch the list up now).
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen("app-focused", () => {
+      void reloadMessages();
+      void loadUnreadCounts();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [reloadMessages, loadUnreadCounts]);
+
   // Polling safety net (the plan's IDLE fallback): if IDLE silently fails
   // on some server/session, mail still arrives within ~2 minutes instead
   // of only on manual Refresh. Silent sync = no spinner/status flash;
@@ -848,18 +868,34 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPreset]);
 
+  // OAuth providers (Gmail / Outlook) share the loopback browser flow;
+  // only the command names and labels differ.
+  const oauthCmds = useCallback(
+    (suffix: "sign_in" | "complete") => {
+      const prefix =
+        formProvider === "outlook" ? "outlook" : "google";
+      return `${suffix === "sign_in" ? "begin" : "complete"}_${prefix}_sign_in`;
+    },
+    [formProvider],
+  );
+
   const signIn = useCallback(async () => {
+    const label = formProvider === "outlook" ? "Microsoft" : "Google";
     setSigningIn(true);
     setError(null);
-    setStatus("Opening Google sign-in in your browser…");
+    setStatus(`Opening ${label} sign-in in your browser…`);
     try {
-      const authUrl = await invoke<string>("begin_google_sign_in");
+      const authUrl = await invoke<string>(oauthCmds("sign_in"));
       await openUrl(authUrl);
-      setStatus("Waiting for Google sign-in to complete in the browser…");
-      const email = await invoke<string>("complete_google_sign_in");
-      setStatus(`Signed in as ${email}. Loading messages…`);
-      setFormEmail(email);
-      setGoogleSignedIn(true);
+      setStatus(`Waiting for ${label} sign-in to complete in the browser…`);
+      const email = await invoke<string>(oauthCmds("complete"));
+      setStatus(
+        email
+          ? `Signed in as ${email}. Loading messages…`
+          : `Signed in with ${label}. Confirm your email, then add the account.`,
+      );
+      if (email) setFormEmail(email);
+      setOauthSignedIn(true);
       await loadAll();
     } catch (e) {
       const msg = String(e);
@@ -873,15 +909,19 @@ function App() {
     } finally {
       setSigningIn(false);
     }
-  }, [loadAll]);
+  }, [loadAll, oauthCmds, formProvider]);
 
   const cancelSignIn = useCallback(async () => {
     try {
-      await invoke("cancel_google_sign_in");
+      await invoke(
+        formProvider === "outlook"
+          ? "cancel_outlook_sign_in"
+          : "cancel_google_sign_in",
+      );
     } catch {
-      // The pending complete_google_sign_in call reports the outcome.
+      // The pending complete_*_sign_in call reports the outcome.
     }
-  }, []);
+  }, [formProvider]);
 
   async function act(label: string, fn: () => Promise<void>) {
     setFormBusy(true);
@@ -919,7 +959,7 @@ function App() {
         presetVariant: formVariant || undefined,
       });
       setFormPassword("");
-      setGoogleSignedIn(false);
+      setOauthSignedIn(false);
       setShowAdd(false);
       await loadAll();
     });
@@ -1299,7 +1339,10 @@ function App() {
                 Provider
                 <select
                   value={formProvider}
-                  onChange={(e) => setFormProvider(e.currentTarget.value)}
+                  onChange={(e) => {
+                    setFormProvider(e.currentTarget.value);
+                    setOauthSignedIn(false);
+                  }}
                 >
                   {presets.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -1374,7 +1417,7 @@ function App() {
 
               <p className="setup-steps">{SETUP_STEPS[formProvider]}</p>
 
-              {isOauth && !googleSignedIn ? (
+              {isOauth && !oauthSignedIn ? (
                 signingIn ? (
                   <div className="form-actions google-row">
                     <button
@@ -1382,7 +1425,7 @@ function App() {
                       className="google-signin-btn"
                       disabled
                     >
-                      Waiting for Google…
+                      Waiting for sign-in…
                     </button>
                     <button type="button" onClick={() => void cancelSignIn()}>
                       Cancel
@@ -1395,7 +1438,9 @@ function App() {
                     onClick={() => void signIn()}
                     disabled={formBusy}
                   >
-                    Sign in with Google
+                    {formProvider === "outlook"
+                      ? "Sign in with Microsoft"
+                      : "Sign in with Google"}
                   </button>
                 )
               ) : (

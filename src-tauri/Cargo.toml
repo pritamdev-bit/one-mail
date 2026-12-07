@@ -37,7 +37,7 @@ lettre = { version = "0.11", features = ["tokio1-native-tls"] }
 base64 = "0.22"
 # Taskbar badge number rendered with the system font (Segoe UI via GDI)
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Foundation"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Foundation", "Win32_System_Threading"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

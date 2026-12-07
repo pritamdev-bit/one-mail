@@ -27,6 +27,18 @@ const GMAIL_SCOPE: &str = "openid email https://mail.google.com/";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 
+// Microsoft Entra (Outlook.com / Microsoft 365) OAuth2 — plan.md Phase 6.
+// "common" tenant accepts both organizational and personal Microsoft
+// accounts. Scopes are the full resource forms per Microsoft's IMAP/SMTP
+// OAuth docs; openid/profile give an ID token to read the signed-in
+// account's email address from.
+const OUTLOOK_AUTH_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+const OUTLOOK_TOKEN_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+const OUTLOOK_SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser.All \
+    https://outlook.office.com/SMTP.Send offline_access openid profile";
+const OUTLOOK_REFRESH_SCOPE: &str =
+    "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send";
+
 type TlsStream = tokio_native_tls::TlsStream<TcpStream>;
 
 // ---------------------------------------------------------------------------
@@ -112,6 +124,67 @@ fn load_gmail_config() -> Result<GmailConfig, String> {
         .to_string())
 }
 
+#[derive(Debug, Clone)]
+struct OutlookConfig {
+    client_id: String,
+    client_secret: String,
+    config_dir: PathBuf,
+}
+
+/// Microsoft Entra app credentials (Phase 6): env vars
+/// OUTLOOK_CLIENT_ID / OUTLOOK_CLIENT_SECRET, or outlook_client_id /
+/// outlook_client_secret in the same git-ignored dev-config.toml as Gmail.
+/// The app is registered as a confidential client (client secret sent at
+/// the token endpoint, like the Google dev setup).
+fn load_outlook_config() -> Result<OutlookConfig, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("current dir: {e}"))?;
+
+    let env_id = std::env::var("OUTLOOK_CLIENT_ID").unwrap_or_default();
+    let env_secret = std::env::var("OUTLOOK_CLIENT_SECRET").unwrap_or_default();
+    if !env_id.trim().is_empty() && !env_secret.trim().is_empty() {
+        return Ok(OutlookConfig {
+            client_id: env_id.trim().to_string(),
+            client_secret: env_secret.trim().to_string(),
+            config_dir: cwd,
+        });
+    }
+
+    let candidates = [
+        cwd.join("dev-config.toml"),
+        cwd.join("..").join("dev-config.toml"),
+        cwd.join("src-tauri").join("..").join("dev-config.toml"),
+    ];
+    for path in &candidates {
+        if path.exists() {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let client_id = config_value(&text, "outlook_client_id").unwrap_or_default();
+            let client_secret =
+                config_value(&text, "outlook_client_secret").unwrap_or_default();
+            if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+                return Err(
+                    "dev-config.toml is missing outlook_client_id / outlook_client_secret \
+                     — fill them in (see dev-config.example.toml), then click “Sign in with Microsoft”."
+                        .to_string(),
+                );
+            }
+            let config_dir = path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| cwd.clone());
+            return Ok(OutlookConfig {
+                client_id: client_id.trim().to_string(),
+                client_secret: client_secret.trim().to_string(),
+                config_dir,
+            });
+        }
+    }
+
+    Err("No Outlook OAuth config found. Create dev-config.toml at the repo root \
+         (see dev-config.example.toml), or set OUTLOOK_CLIENT_ID / OUTLOOK_CLIENT_SECRET env vars."
+        .to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredToken {
     refresh_token: String,
@@ -147,6 +220,24 @@ fn save_stored_token(cfg: &GmailConfig, token: &StoredToken) -> Result<(), Strin
         .map_err(|e| format!("saving {}: {e}", token_path(cfg).display()))
 }
 
+// Outlook sign-in result (refresh token + email), kept in dev-outlook-oauth.json
+// next to dev-config.toml until Add Account copies the refresh token into
+// the OS keychain — same pattern as the Gmail Phase 1 spike file.
+fn outlook_token_path(cfg: &OutlookConfig) -> PathBuf {
+    cfg.config_dir.join("dev-outlook-oauth.json")
+}
+
+fn load_outlook_stored_token(cfg: &OutlookConfig) -> Option<StoredToken> {
+    let text = std::fs::read_to_string(outlook_token_path(cfg)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_outlook_stored_token(cfg: &OutlookConfig, token: &StoredToken) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(token).map_err(|e| e.to_string())?;
+    std::fs::write(outlook_token_path(cfg), text)
+        .map_err(|e| format!("saving {}: {e}", outlook_token_path(cfg).display()))
+}
+
 fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -163,6 +254,7 @@ struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<u64>,
+    id_token: Option<String>,
     #[allow(dead_code)]
     token_type: Option<String>,
     #[allow(dead_code)]
@@ -170,8 +262,12 @@ struct TokenResponse {
 }
 
 async fn post_token(params: &[(&str, &str)]) -> Result<TokenResponse, String> {
+    post_token_to(TOKEN_URL, params).await
+}
+
+async fn post_token_to(url: &str, params: &[(&str, &str)]) -> Result<TokenResponse, String> {
     let resp = reqwest::Client::new()
-        .post(TOKEN_URL)
+        .post(url)
         .form(params)
         .send()
         .await
@@ -266,13 +362,21 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Begins the flow: binds an ephemeral loopback port (Google Desktop clients
-/// accept any loopback port), spawns the redirect listener, and returns the
-/// authorization URL for the frontend to open in the system browser.
-#[tauri::command]
-async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let cfg = load_gmail_config()?;
-
+/// Shared loopback redirect listener for browser OAuth sign-ins (Google and
+/// Microsoft): binds an ephemeral port (both providers accept any loopback
+/// port), spawns the acceptor, and hands back the redirect URI plus the
+/// code/cancel channels.
+async fn start_oauth_listener(
+    label: &str,
+    redirect_host: &str,
+) -> Result<
+    (
+        String,
+        tokio::sync::oneshot::Receiver<Result<String, String>>,
+        tokio::sync::oneshot::Sender<()>,
+    ),
+    String,
+> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("binding loopback redirect listener: {e}"))?;
@@ -280,10 +384,11 @@ async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<Strin
         .local_addr()
         .map_err(|e| e.to_string())?
         .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/");
+    let redirect_uri = format!("http://{redirect_host}:{port}/");
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let label = label.to_string();
     tokio::spawn(async move {
         let accept_fut = async {
             let (mut socket, _) = listener
@@ -321,7 +426,7 @@ async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<Strin
                     true,
                     "Sign-in complete — you can close this tab and return to One Mail.".to_string(),
                 ),
-                (None, Some(err)) => (false, format!("Google sign-in failed: {err}")),
+                (None, Some(err)) => (false, format!("{label} sign-in failed: {err}")),
                 _ => (false, "No authorization code received.".to_string()),
             };
             let status = if ok { "200 OK" } else { "400 Bad Request" };
@@ -337,7 +442,7 @@ async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<Strin
 
             match (code, error) {
                 (Some(c), _) => Ok(c),
-                (None, Some(err)) => Err(format!("Google sign-in failed: {err}")),
+                (None, Some(err)) => Err(format!("{label} sign-in failed: {err}")),
                 (None, None) => Err("No authorization code in redirect.".to_string()),
             }
         };
@@ -349,6 +454,16 @@ async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<Strin
         };
         let _ = tx.send(result);
     });
+
+    Ok((redirect_uri, rx, cancel_tx))
+}
+
+/// Begins the Google flow and returns the authorization URL for the
+/// frontend to open in the system browser.
+#[tauri::command]
+async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let cfg = load_gmail_config()?;
+    let (redirect_uri, rx, cancel_tx) = start_oauth_listener("Google", "127.0.0.1").await?;
 
     let auth_url = format!(
         "{AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&include_granted_scopes=true",
@@ -434,20 +549,108 @@ async fn complete_google_sign_in(
     Ok(fetched_email)
 }
 
-/// Abandons a browser sign-in the user didn't finish: firing the cancel
-/// channel makes the redirect listener resolve with "Sign-in cancelled.",
-/// which unblocks `complete_google_sign_in` (and the UI) immediately.
+/// Begins the Microsoft flow (Phase 6): same loopback listener, redirect
+/// host `localhost` (the form Microsoft expects registered; any port is
+/// accepted for loopback redirect URIs per RFC 8252).
 #[tauri::command]
-async fn cancel_google_sign_in(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let sender = state
-        .cancel
+async fn begin_outlook_sign_in(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let cfg = load_outlook_config()?;
+    let (redirect_uri, rx, cancel_tx) = start_oauth_listener("Microsoft", "localhost").await?;
+
+    let auth_url = format!(
+        "{OUTLOOK_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&prompt=consent",
+        url_encode(&cfg.client_id),
+        url_encode(&redirect_uri),
+        url_encode(OUTLOOK_SCOPE),
+    );
+
+    *state.pending.lock().map_err(|e| e.to_string())? = Some(PendingSignIn {
+        redirect_uri,
+        receiver: rx,
+    });
+    *state.cancel.lock().map_err(|e| e.to_string())? = Some(cancel_tx);
+    Ok(auth_url)
+}
+
+/// Waits for the Microsoft redirect, exchanges the code, stores the tokens
+/// (dev-outlook-oauth.json until Add Account moves the refresh token to the
+/// keychain), and returns the signed-in email from the ID token.
+#[tauri::command]
+async fn complete_outlook_sign_in(
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let cfg = load_outlook_config()?;
+    let pending = state
+        .pending
         .lock()
         .map_err(|e| e.to_string())?
-        .take();
+        .take()
+        .ok_or_else(|| {
+            "No sign-in in progress — click “Sign in with Microsoft” first.".to_string()
+        })?;
+
+    let code = tokio::time::timeout(Duration::from_secs(300), pending.receiver)
+        .await
+        .map_err(|_| "Timed out waiting for Microsoft sign-in (5 min).".to_string())?
+        .map_err(|_| "Sign-in was cancelled.".to_string())??;
+
+    let token = post_token_to(
+        OUTLOOK_TOKEN_URL,
+        &[
+            ("client_id", &cfg.client_id),
+            ("client_secret", &cfg.client_secret),
+            ("code", &code),
+            ("redirect_uri", &pending.redirect_uri),
+            ("grant_type", "authorization_code"),
+        ],
+    )
+    .await?;
+
+    let refresh_token = token.refresh_token.ok_or_else(|| {
+        "Microsoft did not return a refresh token. Remove One Mail's access at \
+         account.microsoft.com/services and try signing in again so consent is \
+         re-requested with offline access."
+            .to_string()
+    })?;
+
+    let email = token
+        .id_token
+        .as_deref()
+        .and_then(jwt_claim_email)
+        .unwrap_or_default();
+
+    save_outlook_stored_token(
+        &cfg,
+        &StoredToken {
+            refresh_token,
+            email: if email.is_empty() { None } else { Some(email.clone()) },
+            access_token: Some(token.access_token),
+            expires_at: now_epoch() + token.expires_in.unwrap_or(3600).saturating_sub(60),
+        },
+    )?;
+    Ok(email)
+}
+
+async fn cancel_pending_sign_in(state: &AppState) -> Result<(), String> {
+    let sender = state.cancel.lock().map_err(|e| e.to_string())?.take();
     if let Some(tx) = sender {
         let _ = tx.send(());
     }
     Ok(())
+}
+
+/// Abandons a browser sign-in the user didn't finish: firing the cancel
+/// channel makes the redirect listener resolve with "Sign-in cancelled.",
+/// which unblocks the pending `complete_*_sign_in` call (and the UI)
+/// immediately.
+#[tauri::command]
+async fn cancel_google_sign_in(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    cancel_pending_sign_in(&state).await
+}
+
+#[tauri::command]
+async fn cancel_outlook_sign_in(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    cancel_pending_sign_in(&state).await
 }
 
 /// OS text-scale factor (1.0 = 100%): Windows "Make text bigger" setting
@@ -933,6 +1136,27 @@ fn provider_presets() -> Vec<ProviderPreset> {
             default_color: "#555555".into(),
             variants: vec![variant("icloud", "iCloud Mail", "imap.mail.me.com", "smtp.mail.me.com")],
         },
+        ProviderPreset {
+            id: "outlook".into(),
+            label: "Outlook".into(),
+            // D1: IMAP is outlook.office365.com (not imap-mail.outlook.com);
+            // SMTP is smtp-mail.outlook.com:587 STARTTLS (plan.md §4).
+            imap_host: "outlook.office365.com".into(),
+            imap_port: 993,
+            imap_security: "implicit-tls".into(),
+            smtp_host: "smtp-mail.outlook.com".into(),
+            smtp_port: 587,
+            smtp_security: "starttls".into(),
+            auth_type: "oauth2".into(),
+            username_kind: "email".into(),
+            default_color: "#0078D4".into(),
+            variants: vec![variant(
+                "outlook",
+                "Outlook.com / Microsoft 365",
+                "outlook.office365.com",
+                "smtp-mail.outlook.com",
+            )],
+        },
     ]
 }
 
@@ -1059,9 +1283,16 @@ fn add_account(
     // Usernames are derived below from the canonical email (OAuth sign-in
     // may resolve to a different address than the form input).
     let (secret, canonical_email) = if preset.auth_type == "oauth2" {
-        let cfg = load_gmail_config()?;
-        let stored = load_stored_token(&cfg)
-            .ok_or_else(|| "Not signed in to Google yet — use “Sign in with Google” first.".to_string())?;
+        let stored = if preset.id == "outlook" {
+            let cfg = load_outlook_config()?;
+            load_outlook_stored_token(&cfg).ok_or_else(|| {
+                "Not signed in to Microsoft yet — use “Sign in with Microsoft” first.".to_string()
+            })?
+        } else {
+            let cfg = load_gmail_config()?;
+            load_stored_token(&cfg)
+                .ok_or_else(|| "Not signed in to Google yet — use “Sign in with Google” first.".to_string())?
+        };
         let canonical = stored.email.clone().unwrap_or_else(|| email.clone());
         (stored.refresh_token, canonical)
     } else {
@@ -1205,18 +1436,69 @@ async fn imap_login(
     }
 }
 
-async fn account_imap_session(account: &Account, secret: &str) -> Result<async_imap::Session<TlsStream>, String> {
-    if account.auth_type == "oauth2" {
+/// Exchanges a refresh token for a fresh access token at the provider's
+/// token endpoint. Returns (access_token, rotated_refresh_token): Microsoft
+/// rotates refresh tokens, so callers persist a returned replacement back
+/// to the keychain instead of discarding it.
+async fn refresh_access_token(
+    provider: &str,
+    refresh_token: &str,
+) -> Result<(String, Option<String>), String> {
+    if provider == "outlook" {
+        let cfg = load_outlook_config()?;
+        let token = post_token_to(
+            OUTLOOK_TOKEN_URL,
+            &[
+                ("client_id", &cfg.client_id),
+                ("client_secret", &cfg.client_secret),
+                ("refresh_token", refresh_token),
+                ("grant_type", "refresh_token"),
+                ("scope", OUTLOOK_REFRESH_SCOPE),
+            ],
+        )
+        .await
+        .map_err(|e| format!("refreshing Microsoft access token: {e}"))?;
+        Ok((token.access_token, token.refresh_token))
+    } else {
         let cfg = load_gmail_config()?;
         let token = post_token(&[
             ("client_id", &cfg.client_id),
             ("client_secret", &cfg.client_secret),
-            ("refresh_token", secret),
+            ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ])
         .await
         .map_err(|e| format!("refreshing Google access token: {e}"))?;
-        imap_login(account, &account.imap_username, &token.access_token).await
+        Ok((token.access_token, token.refresh_token))
+    }
+}
+
+/// Persists a rotated refresh token (Microsoft) back into the keychain.
+fn persist_rotated_refresh(account_id: i64, rotated: Option<String>) {
+    if let Some(new_refresh) = rotated {
+        let _ = store_secret(account_id, &new_refresh);
+    }
+}
+
+/// Reads the account email out of a Microsoft ID token (display/prefill
+/// only — the authoritative check is the IMAP login at Test/Add time).
+fn jwt_claim_email(id_token: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload = id_token.split('.').nth(1)?;
+    let bytes =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    ["email", "preferred_username", "upn"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(|s| s.to_string()))
+}
+
+async fn account_imap_session(account: &Account, secret: &str) -> Result<async_imap::Session<TlsStream>, String> {
+    if account.auth_type == "oauth2" {
+        let (access_token, rotated) =
+            refresh_access_token(&account.provider, secret).await?;
+        persist_rotated_refresh(account.id, rotated);
+        imap_login(account, &account.imap_username, &access_token).await
     } else {
         imap_login(account, &account.imap_username, secret).await
     }
@@ -1251,10 +1533,23 @@ async fn test_connection_draft(
     };
 
     if draft.auth_type == "oauth2" {
-        let cfg = load_gmail_config()?;
-        let stored = load_stored_token(&cfg)
-            .ok_or_else(|| "Not signed in to Google yet — use “Sign in with Google” first.".to_string())?;
-        let mut session = account_imap_session(&draft, &stored.refresh_token).await?;
+        let refresh_token = if draft.provider == "outlook" {
+            let cfg = load_outlook_config()?;
+            load_outlook_stored_token(&cfg)
+                .ok_or_else(|| {
+                    "Not signed in to Microsoft yet — use “Sign in with Microsoft” first."
+                        .to_string()
+                })?
+                .refresh_token
+        } else {
+            let cfg = load_gmail_config()?;
+            load_stored_token(&cfg)
+                .ok_or_else(|| {
+                    "Not signed in to Google yet — use “Sign in with Google” first.".to_string()
+                })?
+                .refresh_token
+        };
+        let mut session = account_imap_session(&draft, &refresh_token).await?;
         let _ = session.logout().await;
     } else {
         let pw = password.unwrap_or_default();
@@ -2150,6 +2445,7 @@ async fn sync_folders_with_session(
 /// failures are collected in `errors` and never block other accounts.
 #[tauri::command]
 async fn sync_all_accounts(
+    app: tauri::AppHandle,
     db: tauri::State<'_, DbState>,
     limit: Option<u32>,
 ) -> Result<SyncAllResult, String> {
@@ -2271,6 +2567,7 @@ async fn sync_all_accounts(
         }
     }
 
+    refresh_badge_from_cache(&app);
     Ok(SyncAllResult { synced, errors })
 }
 
@@ -2281,6 +2578,7 @@ async fn sync_all_accounts(
 /// the number of headers fetched.
 #[tauri::command]
 async fn sync_account_inbox(
+    app: tauri::AppHandle,
     db: tauri::State<'_, DbState>,
     account_id: i64,
     limit: Option<u32>,
@@ -2324,19 +2622,22 @@ async fn sync_account_inbox(
             Err(_) => return Err("Inbox sync timed out after 45 seconds.".to_string()),
         };
     let fetched_total: usize = folder_datas.iter().map(|f| f.headers.len()).sum();
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    for data in &folder_datas {
-        apply_sync_to_cache(
-            &conn,
-            &account,
-            &data.mailbox_name,
-            &data.folder,
-            data.uid_validity,
-            data.exists,
-            &data.headers,
-            data.flagged_uids.as_ref(),
-        )?;
-    }
+    {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        for data in &folder_datas {
+            apply_sync_to_cache(
+                &conn,
+                &account,
+                &data.mailbox_name,
+                &data.folder,
+                data.uid_validity,
+                data.exists,
+                &data.headers,
+                data.flagged_uids.as_ref(),
+            )?;
+        }
+    } // drop the DB lock before refreshing the badge (it re-locks)
+    refresh_badge_from_cache(&app);
     Ok(fetched_total)
 }
 
@@ -2826,14 +3127,15 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
         .map_err(|e| format!("CAPABILITY failed: {e}"))?;
     if !caps.has_str("IDLE") {
         eprintln!("[idle] account {} has no IDLE capability — polling fallback", account.id);
-        // Polling fallback: keep the session warm with NOOP and tell the UI
-        // to re-check its (cheap, UIDNEXT-gated) delta sync every minute.
+        // Polling fallback: sync the delta on this session every minute
+        // (backend-side, so it works while the webview is asleep), update
+        // the badge, then tell the UI.
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            session
-                .noop()
-                .await
-                .map_err(|e| format!("NOOP failed: {e}"))?;
+            if let Err(e) = sync_inbox_with_session(app, account, &mut session).await {
+                eprintln!("[idle] account {} poll sync failed: {e}", account.id);
+            }
+            refresh_badge_from_cache(app);
             let _ = app.emit("mail-changed", account.id);
         }
     }
@@ -2867,6 +3169,8 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
             Ok(n) => eprintln!("[idle] account {} synced {n} on existing session", account.id),
             Err(e) => eprintln!("[idle] account {} session sync failed: {e}", account.id),
         }
+        // Badge from the backend: correct even if the webview is asleep.
+        refresh_badge_from_cache(app);
         eprintln!("[idle] account {} new data — emitting mail-changed", account.id);
         let _ = app.emit("mail-changed", account.id);
     }
@@ -3166,8 +3470,10 @@ fn render_badge_text_gdi(text: &str) -> Option<Vec<u8>> {
     }
 }
 
-#[tauri::command]
-fn set_taskbar_badge(app: tauri::AppHandle, count: u32) -> Result<(), String> {
+/// Applies the badge directly in the backend so it stays correct even
+/// while the webview is minimized/unfocused (JS timers and event handlers
+/// sleep then — the badge must not depend on them).
+fn apply_taskbar_badge(app: &tauri::AppHandle, count: u32) -> Result<(), String> {
     use tauri::Manager as _;
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
@@ -3205,6 +3511,34 @@ fn set_taskbar_badge(app: tauri::AppHandle, count: u32) -> Result<(), String> {
         let _ = (&window, count);
     }
     Ok(())
+}
+
+#[tauri::command]
+fn set_taskbar_badge(app: tauri::AppHandle, count: u32) -> Result<(), String> {
+    apply_taskbar_badge(&app, count)
+}
+
+/// Total INBOX unread across all accounts, straight from the cache — the
+/// backend counterpart of the frontend's badge push.
+fn total_unread_count(app: &tauri::AppHandle) -> Option<u32> {
+    use tauri::Manager as _;
+    let db = app.state::<DbState>();
+    let conn = db.conn.lock().ok()?;
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+             WHERE mb.folder = 'inbox' AND m.is_read = 0 AND m.flagged_only = 0",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    u32::try_from(n.max(0)).ok()
+}
+
+fn refresh_badge_from_cache(app: &tauri::AppHandle) {
+    if let Some(total) = total_unread_count(app) {
+        let _ = apply_taskbar_badge(app, total);
+    }
 }
 
 /// Moves a message to another logical folder ("trash", "archive", "inbox", …)
@@ -3554,19 +3888,13 @@ async fn send_email(
     let secret = get_secret(account.id)?;
 
     let (credentials, mechanisms) = if account.auth_type == "oauth2" {
-        let cfg = load_gmail_config()?;
-        let token = post_token(&[
-            ("client_id", &cfg.client_id),
-            ("client_secret", &cfg.client_secret),
-            ("refresh_token", &secret),
-            ("grant_type", "refresh_token"),
-        ])
-        .await
-        .map_err(|e| format!("refreshing Google access token for SMTP: {e}"))?;
+        let (access_token, rotated) =
+            refresh_access_token(&account.provider, &secret).await?;
+        persist_rotated_refresh(account.id, rotated);
         (
             lettre::transport::smtp::authentication::Credentials::new(
                 account.smtp_username.clone(),
-                token.access_token,
+                access_token,
             ),
             vec![lettre::transport::smtp::authentication::Mechanism::Xoauth2],
         )
@@ -3860,8 +4188,33 @@ mod tests {
 }
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+/// Windows 11 EcoQoS throttles minimized/background desktop apps (CPU +
+/// timer delays), which starves the IDLE watchers and badge updates while
+/// the window is minimized — mail then only appears on foreground. Opt the
+/// process out: control execution-speedup + ignore-timers masking, both
+/// disabled (StateMask = 0). Masks per winnt.h (not named in windows 0.62).
+#[cfg(windows)]
+fn disable_power_throttling() {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0x0000_0001 | 0x0000_0002,
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const core::ffi::c_void,
+            core::mem::size_of_val(&state) as u32,
+        );
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    disable_power_throttling();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -3945,6 +4298,9 @@ pub fn run() {
             begin_google_sign_in,
             complete_google_sign_in,
             cancel_google_sign_in,
+            begin_outlook_sign_in,
+            complete_outlook_sign_in,
+            cancel_outlook_sign_in,
             get_system_text_scale,
             google_auth_status,
             list_provider_presets,
@@ -3968,6 +4324,16 @@ pub fn run() {
             save_attachment,
             send_email
         ])
+        // On regaining focus, tell the UI to re-read the cache: while the
+        // window is minimized/unfocused the webview sleeps (timers and
+        // event handlers stall), but the backend keeps syncing — this
+        // makes the list catch up the instant the window comes back.
+        .on_window_event(|window, event| {
+            use tauri::Emitter as _;
+            if matches!(event, tauri::WindowEvent::Focused(true)) {
+                let _ = window.emit("app-focused", ());
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

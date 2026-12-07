@@ -22,3 +22,24 @@
 email = "you@gmail.com"
 google_client_id = "xxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxx.apps.googleusercontent.com"
 google_client_secret = "GOCSPX-xxxxxxxxxxxx"
+
+# Outlook.com / Microsoft 365 OAuth2 setup (Phase 6) — fill in only if you
+# want to add Outlook accounts. One-time Microsoft Entra setup (~10 min):
+#   1. entra.microsoft.com -> Identity -> Applications -> App registrations
+#      -> New registration: name "One Mail", Supported account types:
+#      "Accounts in any organizational directory (multitenant) and personal
+#      Microsoft accounts", Redirect URI platform: "Mobile and desktop
+#      applications" with URI http://localhost -> Register.
+#   2. API permissions -> Add a permission -> Microsoft Graph -> Delegated:
+#      IMAP.AccessAsUser.All, SMTP.Send, User.Read (offline_access is
+#      granted by the sign-in consent itself; add it too if listed).
+#   3. Certificates & secrets -> New client secret -> copy the VALUE
+#      (shown once) below. Also copy the Application (client) ID from the
+#      app Overview page.
+#   4. In Outlook.com webmail, enable IMAP first: Settings -> Mail ->
+#      Forwarding and IMAP -> "Let devices and apps use IMAP" ON -> Save.
+# Then in the app: + Add account -> Outlook -> Sign in with Microsoft.
+# Tokens land in git-ignored dev-outlook-oauth.json until the account is
+# added (refresh token then lives in the OS keychain).
+outlook_client_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+outlook_client_secret = "your-client-secret-value"
