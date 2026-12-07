@@ -13,12 +13,12 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 | 2 — Multiple accounts + secure storage | ✅ (Gmail ×2 and Zoho verified live; Yahoo/iCloud presets implemented) |
 | 3 — Local cache + incremental sync | ✅ |
 | 4 — Read, send, reply | ✅ |
-| 5 — Everyday features (IDLE, folders, search, delete/archive) | 🚧 planned |
+| 5 — Everyday features (IDLE, folders, search, delete/archive) | ✅ (folder sync + FTS verified live; IDLE/move UI checks pending) |
 | 6 — Outlook.com OAuth2 | 🚧 planned |
 | 7 — Packaging, signing, auto-update | 🚧 planned |
 | 8 — Themes (finishing touch) | 🚧 planned |
 
-## Features (through Phase 4)
+## Features (through Phase 5)
 
 - **Multi-account unified inbox** — Gmail (OAuth2 sign-in, multiple Google accounts), Zoho Mail (personal/free incl. India `.in`, and paid-org regions; account password or app-specific password when 2FA is on), Yahoo Mail and iCloud Mail (app-password presets). Add/Test/Delete accounts from the sidebar, with per-provider setup guidance in the Add Account form.
 - **Local cache + incremental sync** — messages are stored in SQLite and synced by UID delta (`last_uid` + `uid_validity` per mailbox), so the inbox renders instantly from cache and Refresh only fetches what's new. Per-account sync errors never block other accounts.
@@ -26,6 +26,8 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 - **Attachments** — listed with sizes; **Save** writes the decoded file to your OS Downloads folder.
 - **Compose & reply** — plain-text sending via SMTP from the account of your choice: XOAUTH2 for Gmail, PLAIN/LOGIN for password providers, always over TLS.
 - **Read/unread** — opening a message marks it read on the server; the reading pane can toggle the flag either way (synced + cached).
+- **Folders, search, move** — Inbox/Starred/Sent/Drafts/Trash/Archive tabs backed by real per-account IMAP folders (UID-delta synced like the inbox); FTS5 full-text search across the whole local cache (scoped to the current folder/account); star/unstar from the list or reading pane; Archive, Delete (permanent from Trash), and Restore-to-Inbox via IMAP MOVE with a COPY+EXPUNGE fallback.
+- **Live updates & unread counts** — a per-account IMAP IDLE watcher (25-minute reconnect cycles with fresh auth; 60-second NOOP polling fallback for servers without IDLE) silently syncs new mail as it arrives; per-account unread counts show in the sidebar and the title total.
 - **Desktop UI details** — dark primary theme (IBM Plex Mono, follows your OS text-size setting), draggable sidebar that collapses to an icons-only rail, top-center toasts for confirmations, slim themed scrollbars.
 
 **Security:** passwords and OAuth refresh tokens live **only in the OS keychain** (never in SQLite, config files, or logs); connections are TLS-only; HTML mail is sanitized and sandboxed before display. The git-ignored `dev-config.toml` / `dev-oauth.json` files exist only for the Phase 1 OAuth spike client credentials — account secrets themselves are in the keychain.
@@ -74,7 +76,7 @@ Account configs ─► Sync engine (IMAP) ─► Local SQLite ─► UI (unified
 | Backend | Rust (`src-tauri/src/lib.rs`) — account manager, IMAP sync engine, SMTP sender, SQLite store |
 | Local DB | SQLite via `rusqlite` (bundled; includes FTS5) |
 | Secrets | OS keychain via `keyring` v4 (`v1` feature) |
-| IMAP | `async-imap` 0.12 (UID search/fetch, IDLE-ready), `tokio-native-tls` |
+| IMAP | `async-imap` 0.12 (UID search/fetch, IDLE live updates), `tokio-native-tls` |
 | Parsing | `mail-parser` 1.0 (`MessageParser` v1 API) |
 | SMTP | `lettre` 0.11 (PLAIN/LOGIN, XOAUTH2) |
 
@@ -92,7 +94,6 @@ dev-config.example.toml   Gmail OAuth client template (copy to git-ignored dev-c
 
 ## Roadmap
 
-- **Phase 5** — IMAP IDLE live updates, real folders (Sent/Drafts/Trash/Archive), FTS5 search over the whole cache, delete/archive.
 - **Phase 6** — Outlook.com via Microsoft Entra OAuth2 (XOAUTH2 for IMAP + SMTP).
 - **Phase 7** — Installers, code signing/notarization, auto-update.
 - **Phase 8 (finishing touch)** — Theme system: Dark (primary, current), Monochrome, and Light (orange accent) with a persisted switcher.

@@ -599,7 +599,7 @@ async fn fetch_gmail_headers(limit: Option<u32>) -> Result<Vec<MessageHeader>, S
     let stream = session
         .fetch(
             &sequence_set,
-            "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+            "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
         )
         .await
         .map_err(|e| format!("FETCH failed: {e}"))?;
@@ -682,6 +682,7 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL,
     name TEXT NOT NULL,
+    folder TEXT NOT NULL DEFAULT 'inbox',
     uid_validity INTEGER,
     last_uid INTEGER NOT NULL DEFAULT 0,
     exists_count INTEGER NOT NULL DEFAULT 0,
@@ -702,6 +703,8 @@ CREATE TABLE IF NOT EXISTS messages (
     timestamp INTEGER,
     snippet TEXT,
     is_read INTEGER NOT NULL DEFAULT 0,
+    is_flagged INTEGER NOT NULL DEFAULT 0,
+    flagged_only INTEGER NOT NULL DEFAULT 0,
     has_attachments INTEGER NOT NULL DEFAULT 0,
     body_text TEXT,
     body_html TEXT,
@@ -709,10 +712,33 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_timestamp_idx ON messages (timestamp DESC);
 CREATE INDEX IF NOT EXISTS messages_account_timestamp_idx ON messages (account_id, timestamp DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    subject, from_name, from_addr, body_text,
+    content='messages', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, subject, from_name, from_addr, body_text)
+    VALUES (new.id, new.subject, new.from_name, new.from_addr, new.body_text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, from_name, from_addr, body_text)
+    VALUES ('delete', old.id, old.subject, old.from_name, old.from_addr, old.body_text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF subject, from_name, from_addr, body_text ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, from_name, from_addr, body_text)
+    VALUES ('delete', old.id, old.subject, old.from_name, old.from_addr, old.body_text);
+    INSERT INTO messages_fts(rowid, subject, from_name, from_addr, body_text)
+    VALUES (new.id, new.subject, new.from_name, new.from_addr, new.body_text);
+END;
 ";
 
 struct DbState {
     conn: Mutex<rusqlite::Connection>,
+}
+
+/// Accounts that already have an IDLE watcher task (Phase 5 live updates).
+struct WatchState {
+    started: Mutex<std::collections::HashSet<i64>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1285,6 +1311,9 @@ struct UnifiedMessage {
     timestamp: Option<i64>,
     unread: bool,
     snippet: Option<String>,
+    folder: String,
+    mailbox: String,
+    flagged: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1321,7 +1350,7 @@ async fn fetch_headers_for_session(
     let stream = session
         .fetch(
             &sequence_set,
-            "(FLAGS UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+            "(FLAGS UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
         )
         .await
         .map_err(|e| format!("FETCH failed: {e}"))?;
@@ -1366,6 +1395,9 @@ async fn fetch_headers_for_session(
             timestamp: fetch.internal_date().map(|d| d.timestamp()),
             unread: !flags_debug.contains("Seen"),
             snippet: None,
+            folder: "inbox".to_string(),
+            mailbox: "INBOX".to_string(),
+            flagged: flags_debug.contains("Flagged"),
         });
     }
     Ok(out)
@@ -1442,6 +1474,10 @@ struct FetchedHeader {
     date: Option<String>,
     timestamp: Option<i64>,
     unread: bool,
+    flagged: bool,
+    /// Fetched only because it is flagged on the server (older than the
+    /// cached window): belongs in Starred/Search, not the folder window.
+    flagged_only: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1460,18 +1496,84 @@ struct SyncAllResult {
     errors: Vec<AccountFetchError>,
 }
 
+fn table_has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("pragma table_info({table}): {e}"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for c in cols {
+        if c.map_err(|e| e.to_string())? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn get_mailbox_state(
     conn: &rusqlite::Connection,
     account_id: i64,
+    mailbox_name: &str,
 ) -> Result<Option<(i64, Option<i64>, i64)>, String> {
     use rusqlite::OptionalExtension;
     conn.query_row(
-        "SELECT id, uid_validity, last_uid FROM mailboxes WHERE account_id = ?1 AND name = 'INBOX'",
-        rusqlite::params![account_id],
+        "SELECT id, uid_validity, last_uid FROM mailboxes WHERE account_id = ?1 AND name = ?2",
+        rusqlite::params![account_id, mailbox_name],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .optional()
     .map_err(|e| format!("query mailbox state: {e}"))
+}
+
+/// All synced mailboxes for an account, keyed by server mailbox name:
+/// name → (uid_validity, last_uid).
+fn get_all_mailbox_states(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+) -> Result<std::collections::HashMap<String, (Option<i64>, i64)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT name, uid_validity, last_uid FROM mailboxes WHERE account_id = ?1")
+        .map_err(|e| format!("query mailbox states: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params![account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|e| format!("query mailbox states: {e}"))?;
+    let mut out = std::collections::HashMap::new();
+    for r in rows {
+        let (name, validity, last) = r.map_err(|e| e.to_string())?;
+        out.insert(name, (validity, last));
+    }
+    Ok(out)
+}
+
+/// All cached UIDs per server mailbox name for one account — used to spot
+/// flagged messages that exist on the server but predate the cached window.
+fn get_all_cached_uids(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+) -> Result<std::collections::HashMap<String, std::collections::HashSet<u32>>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT mb.name, m.uid FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+             WHERE m.account_id = ?1",
+        )
+        .map_err(|e| format!("query cached uids: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params![account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("query cached uids: {e}"))?;
+    let mut out: std::collections::HashMap<String, std::collections::HashSet<u32>> =
+        std::collections::HashMap::new();
+    for r in rows {
+        let (name, uid) = r.map_err(|e| e.to_string())?;
+        if let Ok(uid) = u32::try_from(uid) {
+            out.entry(name).or_default().insert(uid);
+        }
+    }
+    Ok(out)
 }
 
 /// Writes one account's fetched headers into the cache. Handles the
@@ -1481,18 +1583,21 @@ fn get_mailbox_state(
 fn apply_sync_to_cache(
     conn: &rusqlite::Connection,
     account: &Account,
+    mailbox_name: &str,
+    folder: &str,
     uid_validity: Option<u32>,
     exists: u32,
     headers: &[FetchedHeader],
+    flagged_uids: Option<&std::collections::HashSet<u32>>,
 ) -> Result<(usize, i64), String> {
     let new_validity: Option<i64> = uid_validity.map(|v| v as i64);
 
-    let (mailbox_id, mut last_uid) = match get_mailbox_state(conn, account.id)? {
+    let (mailbox_id, mut last_uid) = match get_mailbox_state(conn, account.id, mailbox_name)? {
         None => {
             conn.execute(
-                "INSERT INTO mailboxes (account_id, name, uid_validity, last_uid, exists_count) \
-                 VALUES (?1, 'INBOX', ?2, 0, ?3)",
-                rusqlite::params![account.id, new_validity, exists as i64],
+                "INSERT INTO mailboxes (account_id, name, folder, uid_validity, last_uid, exists_count) \
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                rusqlite::params![account.id, mailbox_name, folder, new_validity, exists as i64],
             )
             .map_err(|e| format!("insert mailbox: {e}"))?;
             (conn.last_insert_rowid(), 0)
@@ -1519,13 +1624,14 @@ fn apply_sync_to_cache(
     for h in headers {
         conn.execute(
             "INSERT INTO messages (account_id, mailbox_id, uid, message_id_header, subject, \
-             from_name, from_addr, date, timestamp, is_read, has_attachments) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0) \
+             from_name, from_addr, date, timestamp, is_read, is_flagged, has_attachments, flagged_only) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12) \
              ON CONFLICT (mailbox_id, uid) DO UPDATE SET \
              message_id_header = excluded.message_id_header, \
              subject = excluded.subject, from_name = excluded.from_name, \
              from_addr = excluded.from_addr, date = excluded.date, \
-             timestamp = excluded.timestamp, is_read = excluded.is_read",
+             timestamp = excluded.timestamp, is_read = excluded.is_read, \
+             is_flagged = excluded.is_flagged, flagged_only = excluded.flagged_only",
             rusqlite::params![
                 account.id,
                 mailbox_id,
@@ -1537,11 +1643,41 @@ fn apply_sync_to_cache(
                 h.date.as_deref(),
                 h.timestamp,
                 if h.unread { 0 } else { 1 },
+                if h.flagged { 1 } else { 0 },
+                if h.flagged_only { 1 } else { 0 },
             ],
         )
         .map_err(|e| format!("upsert message uid {}: {e}", h.uid))?;
         if (h.uid as i64) > last_uid {
             last_uid = h.uid as i64;
+        }
+    }
+
+    // Flag reconciliation: a message unstarred on the server (webmail, phone)
+    // keeps its stale cached flag until its header happens to be refetched.
+    // When we have the server's current FLAGGED set, clear cached flags for
+    // UIDs no longer in it.
+    if let Some(server_flagged) = flagged_uids {
+        let mut stmt = conn
+            .prepare("SELECT uid FROM messages WHERE mailbox_id = ?1 AND is_flagged = 1")
+            .map_err(|e| format!("query cached flagged uids: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![mailbox_id], |r| r.get::<_, i64>(0))
+            .map_err(|e| format!("query cached flagged uids: {e}"))?;
+        let mut stale: Vec<i64> = Vec::new();
+        for r in rows {
+            let uid = r.map_err(|e| e.to_string())?;
+            if u32::try_from(uid).map_or(true, |u| !server_flagged.contains(&u)) {
+                stale.push(uid);
+            }
+        }
+        drop(stmt);
+        for uid in stale {
+            conn.execute(
+                "UPDATE messages SET is_flagged = 0 WHERE mailbox_id = ?1 AND uid = ?2",
+                rusqlite::params![mailbox_id, uid],
+            )
+            .map_err(|e| format!("clearing stale flag for uid {uid}: {e}"))?;
         }
     }
 
@@ -1570,75 +1706,308 @@ fn unified_from_row(row: &rusqlite::Row) -> rusqlite::Result<UnifiedMessage> {
         timestamp: row.get(9)?,
         unread: is_read == 0,
         snippet: row.get(12)?,
+        folder: row.get(13)?,
+        mailbox: row.get(14)?,
+        flagged: row.get::<_, i64>(15)? != 0,
     })
 }
 
-const CACHED_SELECT: &str = "SELECT m.account_id, a.provider, a.email, a.color, m.uid, \
-    m.subject, m.from_name, m.from_addr, m.date, m.timestamp, m.is_read, m.id, m.snippet \
-    FROM messages m JOIN accounts a ON a.id = m.account_id";
+/// Gmail's Archive folder is All Mail, which contains INBOX copies too.
+/// An All-Mail row is a duplicate (not archived) when the same Message-ID
+/// exists in the account's INBOX mailbox — hide those from Archive views.
+const ARCHIVE_DEDUPE: &str = "NOT EXISTS (SELECT 1 FROM messages m2 \
+    JOIN mailboxes mb2 ON mb2.id = m2.mailbox_id \
+    WHERE mb2.account_id = m.account_id AND mb2.folder = 'inbox' \
+    AND ((m.message_id_header IS NOT NULL \
+    AND m2.message_id_header = m.message_id_header) \
+    OR (m2.subject IS m.subject AND m2.timestamp IS m.timestamp \
+    AND m2.from_addr IS m.from_addr)))";
 
-/// Cache-first inbox source: newest cached messages (optionally one account),
-/// no network. This is what the UI renders on startup (instant, offline-safe).
+const CACHED_SELECT: &str = "SELECT m.account_id, a.provider, a.email, a.color, m.uid, \
+    m.subject, m.from_name, m.from_addr, m.date, m.timestamp, m.is_read, m.id, m.snippet, \
+    mb.folder, mb.name, m.is_flagged \
+    FROM messages m JOIN accounts a ON a.id = m.account_id \
+    JOIN mailboxes mb ON mb.id = m.mailbox_id";
+
+/// Cache-first message source: newest cached messages (optionally scoped to
+/// one account and/or one logical folder; folder "starred" means flagged
+/// messages in any folder except Trash), no network. This is what the UI
+/// renders on startup (instant, offline-safe) and when switching tabs.
 #[tauri::command]
 fn get_cached_messages(
     db: tauri::State<'_, DbState>,
     account_id: Option<i64>,
+    folder: Option<String>,
     limit: Option<i64>,
 ) -> Result<Vec<UnifiedMessage>, String> {
     let limit = limit.unwrap_or(200).clamp(1, 1000);
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    if let Some(account_id) = account_id {
-        let mut stmt = conn
-            .prepare(&format!(
-                "{CACHED_SELECT} WHERE m.account_id = ?1 \
-                 ORDER BY (m.timestamp IS NULL) ASC, m.timestamp DESC, m.id DESC LIMIT ?2"
-            ))
-            .map_err(|e| format!("query cached messages: {e}"))?;
-        let rows = stmt
-            .query_map(rusqlite::params![account_id, limit], unified_from_row)
-            .map_err(|e| format!("query cached messages: {e}"))?;
-        for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+    if account_id.is_some() {
+        clauses.push("m.account_id = ?".to_string());
+        values.push(account_id.as_ref().unwrap());
+    }
+    match folder.as_deref() {
+        // Starred includes window-external flagged extras; every other
+        // folder view shows only its recent window (flagged_only = 0), so an
+        // old starred message does not stray into e.g. the Inbox list.
+        // Archive rows that duplicate an INBOX copy (Gmail All Mail) and
+        // their starred twins are hidden via ARCHIVE_DEDUPE.
+        Some("starred") => clauses.push(format!(
+            "m.is_flagged = 1 AND mb.folder != 'trash' \
+             AND (mb.folder != 'archive' OR {ARCHIVE_DEDUPE})"
+        )),
+        Some("archive") => {
+            clauses.push("mb.folder = 'archive'".to_string());
+            clauses.push("m.flagged_only = 0".to_string());
+            clauses.push(ARCHIVE_DEDUPE.to_string());
         }
+        Some(_) => {
+            clauses.push("mb.folder = ?".to_string());
+            values.push(folder.as_ref().unwrap());
+            clauses.push("m.flagged_only = 0".to_string());
+        }
+        None => clauses.push("m.flagged_only = 0".to_string()),
+    }
+    values.push(&limit);
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
     } else {
-        let mut stmt = conn
-            .prepare(&format!(
-                "{CACHED_SELECT} \
-                 ORDER BY (m.timestamp IS NULL) ASC, m.timestamp DESC, m.id DESC LIMIT ?1"
-            ))
-            .map_err(|e| format!("query cached messages: {e}"))?;
-        let rows = stmt
-            .query_map(rusqlite::params![limit], unified_from_row)
-            .map_err(|e| format!("query cached messages: {e}"))?;
-        for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
-        }
+        format!("WHERE {} ", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "{CACHED_SELECT} {where_sql}ORDER BY (m.timestamp IS NULL) ASC, m.timestamp DESC, m.id DESC LIMIT ?"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("query cached messages: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values), unified_from_row)
+        .map_err(|e| format!("query cached messages: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
     }
     Ok(out)
 }
 
-/// Network half of one account's sync: SELECT INBOX, then UID-search the delta
-/// (UIDs > last_uid; on first sync, `ALL` sliced to the latest `limit`) and
-/// UIDFETCH just those headers. Returns (uid_validity, exists, headers).
-async fn sync_account_headers(
-    account: &Account,
-    secret: &str,
-    last_uid: i64,
-    limit: u32,
-) -> Result<(Option<u32>, u32, Vec<FetchedHeader>), String> {
-    let mut session = account_imap_session(account, secret).await?;
+/// Unread INBOX counts per account (for sidebar badges + the title total).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountUnreadCount {
+    account_id: i64,
+    unread: i64,
+}
 
-    let mailbox = session
-        .select("INBOX")
-        .await
-        .map_err(|e| format!("SELECT INBOX failed: {e}"))?;
-    let uid_validity = mailbox.uid_validity;
-    let exists = mailbox.exists;
-    if exists == 0 {
-        let _ = session.logout().await;
-        return Ok((uid_validity, exists, Vec::new()));
+#[tauri::command]
+fn get_unread_counts(
+    db: tauri::State<'_, DbState>,
+) -> Result<Vec<AccountUnreadCount>, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, COUNT(m.id) FROM accounts a \
+             LEFT JOIN mailboxes mb ON mb.account_id = a.id AND mb.folder = 'inbox' \
+             LEFT JOIN messages m ON m.mailbox_id = mb.id AND m.is_read = 0 AND m.flagged_only = 0 \
+             GROUP BY a.id ORDER BY a.id",
+        )
+        .map_err(|e| format!("query unread counts: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(AccountUnreadCount {
+                account_id: row.get(0)?,
+                unread: row.get(1)?,
+            })
+        })
+        .map_err(|e| format!("query unread counts: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
     }
+    Ok(out)
+}
+
+/// Full-text search over the local cache (FTS5 external-content index fed by
+/// triggers). Each query term is quoted and prefix-matched, ANDed together.
+/// Optionally scoped to one account and/or logical folder ("starred" =
+/// flagged messages in any folder except Trash). Results are ranked by FTS
+/// relevance.
+#[tauri::command]
+fn search_messages(
+    db: tauri::State<'_, DbState>,
+    query: String,
+    account_id: Option<i64>,
+    folder: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<UnifiedMessage>, String> {
+    let limit = limit.unwrap_or(200).clamp(1, 1000);
+    let match_expr = query
+        .split_whitespace()
+        .map(|term| format!("\"{}\"*", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    if match_expr.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let mut clauses: Vec<String> = vec!["messages_fts MATCH ?".to_string()];
+    let mut values: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+    values.push(&match_expr);
+    if account_id.is_some() {
+        clauses.push("m.account_id = ?".to_string());
+        values.push(account_id.as_ref().unwrap());
+    }
+    match folder.as_deref() {
+        Some("starred") => clauses.push(format!(
+            "m.is_flagged = 1 AND mb.folder != 'trash' \
+             AND (mb.folder != 'archive' OR {ARCHIVE_DEDUPE})"
+        )),
+        Some("archive") => {
+            clauses.push("mb.folder = 'archive'".to_string());
+            clauses.push(ARCHIVE_DEDUPE.to_string());
+        }
+        Some(_) => {
+            clauses.push("mb.folder = ?".to_string());
+            values.push(folder.as_ref().unwrap());
+        }
+        None => {}
+    }
+    values.push(&limit);
+
+    let sql = format!(
+        "SELECT m.account_id, a.provider, a.email, a.color, m.uid, \
+         m.subject, m.from_name, m.from_addr, m.date, m.timestamp, m.is_read, m.id, m.snippet, \
+         mb.folder, mb.name, m.is_flagged \
+         FROM messages_fts \
+         JOIN messages m ON m.rowid = messages_fts.rowid \
+         JOIN accounts a ON a.id = m.account_id \
+         JOIN mailboxes mb ON mb.id = m.mailbox_id \
+         WHERE {} ORDER BY bm25(messages_fts) LIMIT ?",
+        clauses.join(" AND ")
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("search messages: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values), unified_from_row)
+        .map_err(|e| format!("search messages: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+struct FolderSyncData {
+    folder: String,
+    mailbox_name: String,
+    uid_validity: Option<u32>,
+    exists: u32,
+    headers: Vec<FetchedHeader>,
+    /// Server-side FLAGGED UID set for this folder (None when the search
+    /// failed) — used to reconcile stale cached flags.
+    flagged_uids: Option<std::collections::HashSet<u32>>,
+}
+
+/// Logical folders → server mailbox name candidates per provider (first
+/// candidate that SELECTs successfully wins; unknown folders are skipped).
+fn folder_candidates(provider: &str) -> Vec<(&'static str, Vec<&'static str>)> {
+    match provider {
+        "gmail" => vec![
+            ("inbox", vec!["INBOX"]),
+            ("sent", vec!["[Gmail]/Sent Mail", "Sent Mail", "Sent"]),
+            ("drafts", vec!["[Gmail]/Drafts", "Drafts"]),
+            ("trash", vec!["[Gmail]/Trash", "Trash"]),
+            ("archive", vec!["[Gmail]/All Mail", "All Mail", "Archive"]),
+        ],
+        "outlook" => vec![
+            ("inbox", vec!["INBOX"]),
+            ("sent", vec!["Sent Items", "Sent"]),
+            ("drafts", vec!["Drafts"]),
+            ("trash", vec!["Deleted Items", "Trash"]),
+            ("archive", vec!["Archive"]),
+        ],
+        _ => vec![
+            ("inbox", vec!["INBOX"]),
+            ("sent", vec!["Sent"]),
+            ("drafts", vec!["Drafts"]),
+            ("trash", vec!["Trash"]),
+            ("archive", vec!["Archive"]),
+        ],
+    }
+}
+
+/// Network half of one account's sync: for each logical folder, SELECT it,
+/// UID-search the delta (UIDs > last_uid; on first sync, `ALL` sliced to the
+/// latest `limit`) and UIDFETCH just those headers. Also UID-searches
+/// FLAGGED and fetches any flagged headers not yet cached — starred mail
+/// older than the cached window would otherwise never appear in Starred.
+/// The caller owns the session (login/logout) so IDLE can reuse this on an
+/// existing session.
+async fn sync_folders_with_session(
+    session: &mut async_imap::Session<TlsStream>,
+    account: &Account,
+    last_uids: &std::collections::HashMap<String, (Option<i64>, i64)>,
+    cached_uids: &std::collections::HashMap<String, std::collections::HashSet<u32>>,
+    limit: u32,
+) -> Result<Vec<FolderSyncData>, String> {
+    let mut out: Vec<FolderSyncData> = Vec::new();
+
+    'folders: for (logical, candidates) in folder_candidates(&account.provider) {
+        let mut selected: Option<(String, async_imap::types::Mailbox)> = None;
+        for cand in &candidates {
+            match session.select(*cand).await {
+                Ok(mbox) => {
+                    selected = Some((cand.to_string(), mbox));
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+        let Some((mailbox_name, mailbox)) = selected else {
+            continue;
+        };
+        let uid_validity = mailbox.uid_validity;
+        let exists = mailbox.exists;
+        let last_uid = last_uids
+            .get(&mailbox_name)
+            .map(|(_, last)| *last)
+            .unwrap_or(0);
+
+        // Flagged (starred) mail anywhere in the folder's history, not just
+        // the recent window: fetch headers for flagged UIDs we have not
+        // cached yet. A failed search just skips the extras this round.
+        let flagged_set: Option<std::collections::HashSet<u32>> =
+            match session.uid_search("FLAGGED").await {
+                Ok(found) => Some(found.into_iter().collect()),
+                Err(_) => None,
+            };
+        let cached_here = cached_uids.get(&mailbox_name);
+        let flagged_extras: Vec<u32> = flagged_set
+            .as_ref()
+            .map(|set| {
+                set.iter()
+                    .copied()
+                    .filter(|u| cached_here.map_or(true, |c| !c.contains(u)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if exists == 0 {
+            out.push(FolderSyncData {
+                folder: logical.to_string(),
+                mailbox_name: mailbox_name.clone(),
+                uid_validity,
+                exists,
+                headers: Vec::new(),
+                flagged_uids: flagged_set.clone(),
+            });
+            continue;
+        }
 
     // Fast path: SELECT's UIDNEXT already proves there is nothing new.
     // (Needed because "UID <last+1>:*" is an inverted range when last_uid is
@@ -1646,9 +2015,16 @@ async fn sync_account_headers(
     // max message again, which would refetch duplicates on every sync.)
     if last_uid > 0 {
         if let Some(uid_next) = mailbox.uid_next {
-            if (last_uid as u32) >= uid_next.saturating_sub(1) {
-                let _ = session.logout().await;
-                return Ok((uid_validity, exists, Vec::new()));
+            if (last_uid as u32) >= uid_next.saturating_sub(1) && flagged_extras.is_empty() {
+                out.push(FolderSyncData {
+                    folder: logical.to_string(),
+                    mailbox_name: mailbox_name.clone(),
+                    uid_validity,
+                    exists,
+                    headers: Vec::new(),
+                    flagged_uids: flagged_set.clone(),
+                });
+                continue 'folders;
             }
         }
     }
@@ -1668,27 +2044,44 @@ async fn sync_account_headers(
         .filter(|u| last_uid == 0 || i64::from(*u) > last_uid)
         .collect();
     uids.sort_unstable();
-    if uids.is_empty() {
-        let _ = session.logout().await;
-        return Ok((uid_validity, exists, Vec::new()));
+    if uids.is_empty() && flagged_extras.is_empty() {
+        out.push(FolderSyncData {
+            folder: logical.to_string(),
+            mailbox_name: mailbox_name.clone(),
+            uid_validity,
+            exists,
+            headers: Vec::new(),
+            flagged_uids: flagged_set.clone(),
+        });
+        continue 'folders;
     }
 
-    let selected: Vec<u32> = if last_uid > 0 {
+    let effective_limit = if logical == "inbox" { limit } else { limit.min(20) };
+    let mut selected: Vec<u32> = if last_uid > 0 {
         uids
     } else {
-        let skip = uids.len().saturating_sub(limit as usize);
+        let skip = uids.len().saturating_sub(effective_limit as usize);
         uids.into_iter().skip(skip).collect()
     };
-    let uid_set = if selected.len() == 1 {
-        format!("{}", selected[0])
-    } else {
-        format!("{}:{}", selected[0], selected[selected.len() - 1])
-    };
+    // Merge in the not-yet-cached flagged UIDs (may be far older than the
+    // recent window), then fetch by explicit comma list — a range fetch
+    // would pull every message between the oldest extra and the newest.
+    let delta_set: std::collections::HashSet<u32> = selected.iter().copied().collect();
+    let extras_set: std::collections::HashSet<u32> =
+        flagged_extras.iter().copied().collect();
+    selected.extend(flagged_extras);
+    selected.sort_unstable();
+    selected.dedup();
+    let uid_set = selected
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
 
     let stream = session
         .uid_fetch(
             &uid_set,
-            "(FLAGS UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+            "(FLAGS UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
         )
         .await
         .map_err(|e| format!("UID FETCH failed: {e}"))?;
@@ -1729,11 +2122,22 @@ async fn sync_account_headers(
             date: internal.map(|d| d.to_rfc3339()),
             timestamp: internal.map(|d| d.timestamp()),
             unread: !flags_debug.contains("Seen"),
+            flagged: flags_debug.contains("Flagged"),
+            flagged_only: extras_set.contains(&uid) && !delta_set.contains(&uid),
         });
     }
 
-    let _ = session.logout().await;
-    Ok((uid_validity, exists, headers))
+        out.push(FolderSyncData {
+            folder: logical.to_string(),
+            mailbox_name,
+            uid_validity,
+            exists,
+            headers,
+            flagged_uids: flagged_set,
+        });
+    }
+
+    Ok(out)
 }
 
 /// Syncs every account's INBOX delta into the local cache. Per-account
@@ -1766,12 +2170,14 @@ async fn sync_all_accounts(
             }
         };
 
-        let last_uid = {
+        let (last_uids, cached_uids) = {
             let conn = db.conn.lock().map_err(|e| e.to_string())?;
-            match get_mailbox_state(&conn, account.id) {
-                Ok(Some((_, _, last))) => last,
-                Ok(None) => 0,
-                Err(e) => {
+            match (
+                get_all_mailbox_states(&conn, account.id),
+                get_all_cached_uids(&conn, account.id),
+            ) {
+                (Ok(states), Ok(uids)) => (states, uids),
+                (Err(e), _) | (_, Err(e)) => {
                     errors.push(AccountFetchError {
                         account_id: account.id,
                         email: account.email.clone(),
@@ -1784,26 +2190,64 @@ async fn sync_all_accounts(
 
         // Per-account timeout: a stalled connection must not hang the whole
         // sync (and the UI's Refresh) forever.
-        let timeout_result = tokio::time::timeout(
-            Duration::from_secs(45),
-            sync_account_headers(account, &secret, last_uid, limit),
-        )
-        .await;
+        let sync_future = async {
+            let mut session = account_imap_session(account, &secret).await?;
+            let folders = sync_folders_with_session(
+                &mut session,
+                account,
+                &last_uids,
+                &cached_uids,
+                limit,
+            )
+            .await;
+            let _ = session.logout().await;
+            folders
+        };
+        let timeout_result =
+            tokio::time::timeout(Duration::from_secs(45), sync_future).await;
         match timeout_result {
-            Ok(Ok((uid_validity, exists, headers))) => {
-                let fetched_count = headers.len();
+            Ok(Ok(folder_datas)) => {
+                let fetched_total: usize =
+                    folder_datas.iter().map(|f| f.headers.len()).sum();
                 let conn = db.conn.lock().map_err(|e| e.to_string())?;
-                match apply_sync_to_cache(&conn, account, uid_validity, exists, &headers) {
-                    Ok((_, new_last_uid)) => synced.push(AccountSyncStatus {
-                        account_id: account.id,
-                        email: account.email.clone(),
-                        fetched: fetched_count,
-                        last_uid: new_last_uid,
-                    }),
-                    Err(e) => errors.push(AccountFetchError {
+                let mut inbox_last = last_uids
+                    .get("INBOX")
+                    .map(|(_, l)| *l)
+                    .unwrap_or(0);
+                let mut apply_error: Option<String> = None;
+                for data in &folder_datas {
+                    match apply_sync_to_cache(
+                        &conn,
+                        account,
+                        &data.mailbox_name,
+                        &data.folder,
+                        data.uid_validity,
+                        data.exists,
+                        &data.headers,
+                        data.flagged_uids.as_ref(),
+                    ) {
+                        Ok((_, new_last)) => {
+                            if data.folder == "inbox" {
+                                inbox_last = new_last;
+                            }
+                        }
+                        Err(e) => {
+                            apply_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match apply_error {
+                    Some(e) => errors.push(AccountFetchError {
                         account_id: account.id,
                         email: account.email.clone(),
                         message: e,
+                    }),
+                    None => synced.push(AccountSyncStatus {
+                        account_id: account.id,
+                        email: account.email.clone(),
+                        fetched: fetched_total,
+                        last_uid: inbox_last,
                     }),
                 }
             }
@@ -1830,6 +2274,7 @@ struct CachedMessage {
     id: i64,
     account_id: i64,
     mailbox_name: String,
+    folder: String,
     uid: i64,
     subject: String,
     from_name: Option<String>,
@@ -1843,6 +2288,7 @@ struct CachedMessage {
     snippet: Option<String>,
     is_read: bool,
     has_attachments: bool,
+    flagged: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1869,6 +2315,8 @@ struct MessageDetail {
     date: Option<String>,
     timestamp: Option<i64>,
     is_read: bool,
+    flagged: bool,
+    folder: String,
     message_id_header: Option<String>,
     body_text: Option<String>,
     body_html: Option<String>,
@@ -1983,7 +2431,7 @@ fn load_message_and_account(
             .query_row(
                 "SELECT m.id, m.account_id, mb.name, m.uid, m.subject, m.from_name, \
                  m.from_addr, m.to_addrs, m.date, m.timestamp, m.message_id_header, \
-                 m.body_text, m.body_html, m.snippet, m.is_read, m.has_attachments \
+                 m.body_text, m.body_html, m.snippet, m.is_read, m.has_attachments, mb.folder, m.is_flagged \
                  FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE m.id = ?1",
                 rusqlite::params![message_id],
                 |r| {
@@ -2004,6 +2452,8 @@ fn load_message_and_account(
                         snippet: r.get(13)?,
                         is_read: r.get::<_, i64>(14)? != 0,
                         has_attachments: r.get::<_, i64>(15)? != 0,
+                        folder: r.get(16)?,
+                        flagged: r.get::<_, i64>(17)? != 0,
                     })
                 },
             )
@@ -2083,6 +2533,8 @@ fn build_detail(
         date: msg.date.clone(),
         timestamp: msg.timestamp,
         is_read,
+        flagged: msg.flagged,
+        folder: msg.folder.clone(),
         message_id_header: msg.message_id_header.clone(),
         body_text,
         body_html,
@@ -2192,6 +2644,698 @@ async fn set_message_read(
     )
     .map_err(|e| format!("updating cached read flag: {e}"))?;
     Ok(())
+}
+
+/// Sets the \Flagged flag (star) on the server and in the local cache.
+#[tauri::command]
+async fn set_message_flagged(
+    db: tauri::State<'_, DbState>,
+    message_id: i64,
+    is_flagged: bool,
+) -> Result<(), String> {
+    let (account, msg) = load_message_and_account(&db, message_id)?;
+    let secret = get_secret(account.id)?;
+    let mut session = account_imap_session(&account, &secret).await?;
+    session
+        .select(&msg.mailbox_name)
+        .await
+        .map_err(|e| format!("SELECT {} failed: {e}", msg.mailbox_name))?;
+    let query = if is_flagged {
+        "+FLAGS.SILENT (\\Flagged)"
+    } else {
+        "-FLAGS.SILENT (\\Flagged)"
+    };
+    let stream = session
+        .uid_store(msg.uid.to_string(), query)
+        .await
+        .map_err(|e| format!("UID STORE failed: {e}"))?;
+    let _ = stream
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|e| format!("UID STORE stream: {e}"))?;
+    let _ = session.logout().await;
+
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE messages SET is_flagged = ?1 WHERE id = ?2",
+        rusqlite::params![is_flagged as i64, msg.id],
+    )
+    .map_err(|e| format!("updating cached starred flag: {e}"))?;
+    Ok(())
+}
+
+// --- Phase 5: live updates via IMAP IDLE (polling fallback) ------------------
+//
+// One watcher task per account holds an INBOX IDLE session. Any server push
+// (new mail, expunge, flag change) emits "mail-changed" and the UI silently
+// re-syncs the delta. The IDLE cycle is capped (~25 min, inside the crate's
+// 29-min guidance and well inside Gmail's ~1h OAuth-session life — D17):
+// afterwards the session logs out and reconnects with a fresh token, so
+// routine session/token expiry is the normal path, not an error. Servers
+// without the IDLE capability fall back to a 60-second NOOP poll that emits
+// the same event.
+
+async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<(), String> {
+    use async_imap::extensions::idle::IdleResponse;
+    use tauri::Emitter as _;
+
+    let secret = get_secret(account.id)?;
+    let mut session = account_imap_session(account, &secret).await?;
+    session
+        .select("INBOX")
+        .await
+        .map_err(|e| format!("SELECT INBOX failed: {e}"))?;
+
+    let caps = session
+        .capabilities()
+        .await
+        .map_err(|e| format!("CAPABILITY failed: {e}"))?;
+    if !caps.has_str("IDLE") {
+        // Polling fallback: keep the session warm with NOOP and tell the UI
+        // to re-check its (cheap, UIDNEXT-gated) delta sync every minute.
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            session
+                .noop()
+                .await
+                .map_err(|e| format!("NOOP failed: {e}"))?;
+            let _ = app.emit("mail-changed", account.id);
+        }
+    }
+
+    let mut handle = session.idle();
+    handle
+        .init()
+        .await
+        .map_err(|e| format!("IDLE init failed: {e}"))?;
+    let outcome = {
+        let (fut, _interrupt) = handle.wait_with_timeout(Duration::from_secs(25 * 60));
+        fut.await
+    };
+    match outcome {
+        Ok(IdleResponse::NewData(_)) => {
+            let _ = app.emit("mail-changed", account.id);
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("IDLE wait failed: {e}")),
+    }
+    let mut session = handle
+        .done()
+        .await
+        .map_err(|e| format!("IDLE DONE failed: {e}"))?;
+    let _ = session.logout().await;
+    Ok(())
+}
+
+async fn watch_account(app: tauri::AppHandle, account: Account) {
+    use tauri::Manager as _;
+    loop {
+        // Stop watching accounts the user removed while the app was open.
+        let still_exists = {
+            let db = app.state::<DbState>();
+            match db.conn.lock() {
+                Ok(conn) => conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM accounts WHERE id = ?1",
+                        rusqlite::params![account.id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n > 0)
+                    .unwrap_or(false),
+                Err(_) => false,
+            }
+        };
+        if !still_exists {
+            break;
+        }
+        let _ = watch_once_idle(&app, &account).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+/// Starts an IDLE watcher for every account that does not have one yet.
+/// Idempotent — safe to call after startup and after adding an account.
+#[tauri::command]
+fn start_live_watchers(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, DbState>,
+    watch: tauri::State<'_, WatchState>,
+) -> Result<(), String> {
+    let accounts = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        list_accounts_from(&conn)?
+    };
+    let mut started = watch.started.lock().map_err(|e| e.to_string())?;
+    for account in accounts {
+        if started.insert(account.id) {
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                watch_account(app_clone, account).await;
+            });
+        }
+    }
+    Ok(())
+}
+
+// --- Taskbar unread badge (WhatsApp-style) -----------------------------------
+//
+// Windows has no numeric badge API, so the count is rendered into an overlay
+// icon (red disc, white number) shown at the taskbar button's corner. macOS
+// has a real dock badge API. The frontend pushes the total INBOX unread
+// count whenever it changes; 0 clears the badge.
+
+fn badge_rgba(count: u32) -> Vec<u8> {
+    // Per Microsoft's SetOverlayIcon docs the Shell displays overlays at a
+    // fixed 16x16 logical size (scaled by DPI), placed at the taskbar
+    // button's corner. A disc filling the whole canvas therefore displays
+    // as large as the system allows, sitting inside the button's corner —
+    // the layout Telegram/opencode use. (Verified empirically: tao feeds
+    // rows to CreateIcon top-down, so no pre-flip is applied.)
+    const SIZE: u32 = 48;
+    const CX: i32 = 24;
+    const CY: i32 = 24;
+    const R: i32 = 24;
+
+    fn digit_pattern(ch: char) -> [&'static str; 5] {
+        match ch {
+            '0' => ["111", "101", "101", "101", "111"],
+            '1' => ["010", "110", "010", "010", "111"],
+            '2' => ["111", "001", "111", "100", "111"],
+            '3' => ["111", "001", "011", "001", "111"],
+            '4' => ["101", "111", "001", "001", "001"],
+            '5' => ["111", "100", "111", "001", "111"],
+            '6' => ["111", "100", "111", "101", "111"],
+            '7' => ["111", "001", "010", "010", "010"],
+            '8' => ["111", "101", "111", "101", "111"],
+            '9' => ["111", "101", "111", "001", "111"],
+            _ => ["000", "010", "111", "010", "000"], // '+'
+        }
+    }
+
+    let text: String = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+    // Digits sized to fit inside the disc (diameter 48).
+    let (sx, sy): (i32, i32) = match text.len() {
+        1 => (5, 6),
+        2 => (4, 6),
+        _ => (3, 5),
+    };
+    let text_w = text.len() as i32 * 3 * sx + (text.len() as i32 - 1) * sx;
+    let text_h = 5 * sy;
+    let start_x = CX - text_w / 2;
+    let start_y = CY - text_h / 2;
+
+    let mut px = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let set = |x: i32, y: i32, rgba: [u8; 4], px: &mut [u8]| {
+        if x >= 0 && y >= 0 && x < SIZE as i32 && y < SIZE as i32 {
+            let i = ((y as u32 * SIZE + x as u32) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&rgba);
+        }
+    };
+    for y in 0..SIZE as i32 {
+        for x in 0..SIZE as i32 {
+            let d2 = (x - CX) * (x - CX) + (y - CY) * (y - CY);
+            if d2 <= R * R {
+                set(x, y, [233, 79, 55, 255], &mut px);
+            }
+        }
+    }
+    // Number in the system font (Segoe UI via GDI on Windows) with real
+    // padding inside the disc; bitmap-font fallback elsewhere/on failure.
+    let mut drawn_font = false;
+    #[cfg(windows)]
+    if let Some(coverage) = render_badge_text_gdi(&text) {
+        for (i, cov) in coverage.iter().enumerate() {
+            let a = px[i * 4 + 3];
+            if a > 0 && *cov > 0 {
+                // Blend toward black (the digit color).
+                let t = *cov as u16;
+                for c in 0..3 {
+                    let bg = px[i * 4 + c] as u16;
+                    px[i * 4 + c] = (bg * (255 - t) / 255) as u8;
+                }
+            }
+        }
+        drawn_font = true;
+    }
+    if !drawn_font {
+        for (ci, ch) in text.chars().enumerate() {
+            let pat = digit_pattern(ch);
+            let ox = start_x + ci as i32 * 4 * sx;
+            for (row, line) in pat.iter().enumerate() {
+                for (col, bit) in line.chars().enumerate() {
+                    if bit == '1' {
+                        for dy in 0..sy {
+                            for dx in 0..sx {
+                                set(
+                                    ox + col as i32 * sx + dx,
+                                    start_y + row as i32 * sy + dy,
+                                    [0, 0, 0, 255],
+                                    &mut px,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    px
+}
+
+/// Renders the badge number in Segoe UI with GDI into a 48x48 coverage map
+/// (black-on-white inverted to coverage, top-down). Font size is auto-fit so the text plus a
+/// padding margin stays well inside the disc. None on any GDI failure —
+/// the caller falls back to the bitmap font.
+#[cfg(windows)]
+fn render_badge_text_gdi(text: &str) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::*;
+
+    const SIZE: i32 = 48;
+    // Text box inset from the disc edge: guarantees padding all around.
+    const BOX: i32 = 48;
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let bmp = CreateCompatibleBitmap(screen_dc, SIZE, SIZE);
+        let old_bmp = SelectObject(mem_dc, bmp.into());
+        // White background + black text: coverage is extracted inverted.
+        let brush = CreateSolidBrush(COLORREF(0x00FFFFFF));
+        let old_brush = SelectObject(mem_dc, brush.into());
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: SIZE,
+            bottom: SIZE,
+        };
+        FillRect(mem_dc, &full, brush);
+        SetBkMode(mem_dc, TRANSPARENT);
+        SetTextColor(mem_dc, COLORREF(0x00000000));
+
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut chosen: Option<HFONT> = None;
+        for height in [48, 44, 40, 36, 32] {
+            let mut lf = LOGFONTW::default();
+            lf.lfHeight = -height;
+            lf.lfWeight = 600;
+            lf.lfCharSet = DEFAULT_CHARSET;
+            lf.lfOutPrecision = OUT_DEFAULT_PRECIS;
+            lf.lfClipPrecision = CLIP_DEFAULT_PRECIS;
+            lf.lfQuality = CLEARTYPE_QUALITY;
+            for (i, u) in "Segoe UI".encode_utf16().enumerate() {
+                if i < lf.lfFaceName.len() {
+                    lf.lfFaceName[i] = u;
+                }
+            }
+            let font = CreateFontIndirectW(&lf);
+            if font.is_invalid() {
+                continue;
+            }
+            let old_font = SelectObject(mem_dc, font.into());
+            let mut measure = RECT {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 200,
+            };
+            DrawTextW(mem_dc, &mut wide, &mut measure, DT_CALCRECT | DT_SINGLELINE);
+            let fits =
+                measure.right - measure.left <= BOX && measure.bottom - measure.top <= BOX;
+            SelectObject(mem_dc, old_font);
+            if fits {
+                chosen = Some(font);
+                break;
+            }
+            let _ = DeleteObject(font.into());
+        }
+
+        let coverage = chosen.map(|font| {
+            let old_font = SelectObject(mem_dc, font.into());
+            let inset = (SIZE - BOX) / 2;
+            let mut rect = RECT {
+                left: inset,
+                top: inset,
+                right: SIZE - inset,
+                bottom: SIZE - inset,
+            };
+            DrawTextW(
+                mem_dc,
+                &mut wide,
+                &mut rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            SelectObject(mem_dc, old_font);
+            let _ = DeleteObject(font.into());
+
+            let mut bits = vec![0u8; (SIZE * SIZE * 4) as usize];
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: SIZE,
+                    biHeight: -SIZE,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: 0,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [RGBQUAD::default()],
+            };
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                SIZE as u32,
+                Some(bits.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            // Black text on white: coverage is the inverted channel value.
+            (0..(SIZE * SIZE) as usize)
+                .map(|i| 255 - bits[i * 4])
+                .collect::<Vec<u8>>()
+        });
+
+        SelectObject(mem_dc, old_brush);
+        let _ = DeleteObject(brush.into());
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        coverage
+    }
+}
+
+#[tauri::command]
+fn set_taskbar_badge(app: tauri::AppHandle, count: u32) -> Result<(), String> {
+    use tauri::Manager as _;
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    #[cfg(target_os = "windows")]
+    {
+        if count == 0 {
+            window
+                .set_overlay_icon(None)
+                .map_err(|e| e.to_string())?;
+        } else {
+            window
+                .set_overlay_icon(Some(tauri::image::Image::new_owned(
+                    badge_rgba(count),
+                    48,
+                    48,
+                )))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // No exact-number test possible without a Mac — and at Dock badge
+        // size a number is mush anyway — so just show a red dot.
+        window
+            .set_badge_label(if count == 0 {
+                None
+            } else {
+                Some("\u{25CF}".to_string())
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (&window, count);
+    }
+    Ok(())
+}
+
+/// Moves a message to another logical folder ("trash", "archive", "inbox", …)
+/// or permanently expunges it (target "expunge", used from Trash). Tries
+/// UID MOVE and falls back to COPY + \Deleted + EXPUNGE. The destination UID
+/// (newly assigned by the server) is reconciled via Message-ID search, else
+/// by diffing destination UIDs against the cache, else via a cached twin
+/// (Gmail All Mail already holds a copy — that twin row is replaced, and a
+/// retry after a partial failure reconciles against it instead of erroring).
+/// If it can't be found the cache row is dropped and the next sync's delta
+/// will pick the message up.
+#[tauri::command]
+async fn move_message(
+    db: tauri::State<'_, DbState>,
+    message_id: i64,
+    target_folder: String,
+) -> Result<String, String> {
+    let (account, msg) = load_message_and_account(&db, message_id)?;
+    let secret = get_secret(account.id)?;
+
+    if target_folder == "expunge" {
+        let mut session = account_imap_session(&account, &secret).await?;
+        session
+            .select(&msg.mailbox_name)
+            .await
+            .map_err(|e| format!("SELECT {} failed: {e}", msg.mailbox_name))?;
+        let stream = session
+            .uid_expunge(msg.uid.to_string())
+            .await
+            .map_err(|e| format!("UID EXPUNGE failed: {e}"))?;
+        let _ = stream
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| format!("UID EXPUNGE stream: {e}"))?;
+        let _ = session.logout().await;
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM messages WHERE id = ?1",
+            rusqlite::params![msg.id],
+        )
+        .map_err(|e| format!("removing cached message: {e}"))?;
+        return Ok("Message permanently deleted".to_string());
+    }
+
+    if target_folder == msg.folder {
+        return Err("Message is already in that folder.".to_string());
+    }
+    let candidates = folder_candidates(&account.provider)
+        .into_iter()
+        .find(|(logical, _)| *logical == target_folder.as_str())
+        .map(|(_, c)| c)
+        .ok_or_else(|| format!("unknown folder '{target_folder}'"))?;
+
+    // Destination UIDs already in cache (to spot the moved copy afterwards).
+    let preexisting: Vec<u32> = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.uid FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+                 WHERE m.account_id = ?1 AND mb.folder = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![account.id, target_folder],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut v = Vec::new();
+        for r in rows {
+            if let Ok(uid) = r {
+                if let Ok(uid) = u32::try_from(uid) {
+                    v.push(uid);
+                }
+            }
+        }
+        v
+    };
+
+    // A cached twin in the destination (e.g. Gmail All Mail already holds a
+    // copy of every inbox message): its UID is where the moved copy will
+    // land, and the location update must replace it, not collide with it.
+    let pre_twin_uid: Option<u32> = {
+        use rusqlite::OptionalExtension;
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT m.uid FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+             WHERE m.account_id = ?1 AND mb.folder = ?2 AND m.subject IS ?3 \
+             AND m.timestamp IS ?4 AND m.from_addr IS ?5 LIMIT 1",
+            rusqlite::params![
+                account.id,
+                target_folder,
+                msg.subject,
+                msg.timestamp,
+                msg.from_addr.as_deref()
+            ],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .and_then(|u| u32::try_from(u).ok())
+    };
+
+    let mut session = account_imap_session(&account, &secret).await?;
+    let mut dest: Option<(String, async_imap::types::Mailbox)> = None;
+    for cand in &candidates {
+        match session.select(*cand).await {
+            Ok(mbox) => {
+                dest = Some((cand.to_string(), mbox));
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let (dest_name, dest_mbox) = dest
+        .ok_or_else(|| format!("destination folder not found (tried: {})", candidates.join(", ")))?;
+    let dest_validity = dest_mbox.uid_validity;
+
+    session
+        .select(&msg.mailbox_name)
+        .await
+        .map_err(|e| format!("SELECT {} failed: {e}", msg.mailbox_name))?;
+
+    let moved = session
+        .uid_mv(msg.uid.to_string(), dest_name.as_str())
+        .await
+        .is_ok();
+    // If both MOVE and the COPY fallback fail, the move may still have
+    // happened (e.g. a previous attempt moved it server-side but failed
+    // updating the cache). Don't abort: reconciliation below looks for the
+    // message in the destination and only surfaces this error if it truly
+    // isn't there.
+    let mut copy_error: Option<String> = None;
+    if !moved {
+        let fallback = async {
+            session
+                .uid_copy(msg.uid.to_string(), dest_name.as_str())
+                .await
+                .map_err(|e| format!("copy to {dest_name} failed: {e}"))?;
+            let store_stream = session
+                .uid_store(msg.uid.to_string(), "+FLAGS (\\Deleted)")
+                .await
+                .map_err(|e| format!("mark deleted failed: {e}"))?;
+            let _ = store_stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(|e| format!("mark deleted stream: {e}"))?;
+            let expunge_stream = session
+                .expunge()
+                .await
+                .map_err(|e| format!("expunge failed: {e}"))?;
+            let _ = expunge_stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(|e| format!("expunge stream: {e}"))?;
+            Ok::<(), String>(())
+        };
+        if let Err(e) = fallback.await {
+            copy_error = Some(e);
+        }
+    }
+
+    // Reconcile the destination UID assigned by the server.
+    let _ = session.select(dest_name.as_str()).await;
+    let mut candidate: Option<u32> = None;
+    if let Some(mid) = &msg.message_id_header {
+        let criteria = format!("HEADER Message-ID <{mid}>");
+        if let Ok(found) = session.uid_search(&criteria).await {
+            let found: Vec<u32> = found.into_iter().collect();
+            candidate = found
+                .iter()
+                .copied()
+                .filter(|u| !preexisting.contains(u))
+                .max()
+                .or_else(|| found.iter().copied().max());
+        }
+    }
+    if candidate.is_none() {
+        if let Ok(all) = session.uid_search("ALL").await {
+            candidate = all
+                .into_iter()
+                .filter(|u| !preexisting.contains(u))
+                .max();
+        }
+    }
+    if candidate.is_none() {
+        candidate = pre_twin_uid;
+    }
+    let _ = session.logout().await;
+
+    {
+        use rusqlite::OptionalExtension;
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        let dest_mailbox_id: i64 = match conn
+            .query_row(
+                "SELECT id FROM mailboxes WHERE account_id = ?1 AND name = ?2",
+                rusqlite::params![account.id, dest_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            Some(id) => id,
+            None => {
+                let validity_i64: Option<i64> = dest_validity.map(|v| v as i64);
+                conn.execute(
+                    "INSERT INTO mailboxes (account_id, name, folder, uid_validity, last_uid, exists_count) \
+                     VALUES (?1, ?2, ?3, ?4, 0, 0)",
+                    rusqlite::params![account.id, dest_name, target_folder, validity_i64],
+                )
+                .map_err(|e| format!("insert destination mailbox: {e}"))?;
+                conn.last_insert_rowid()
+            }
+        };
+
+        match candidate {
+            Some(new_uid) => {
+                // Replace any cached twin at the destination UID (All Mail
+                // holding its own copy) instead of colliding with it.
+                conn.execute(
+                    "DELETE FROM messages WHERE mailbox_id = ?1 AND uid = ?2 AND id != ?3",
+                    rusqlite::params![dest_mailbox_id, new_uid as i64, msg.id],
+                )
+                .map_err(|e| format!("removing destination twin: {e}"))?;
+                conn.execute(
+                    "UPDATE messages SET mailbox_id = ?1, uid = ?2 WHERE id = ?3",
+                    rusqlite::params![dest_mailbox_id, new_uid as i64, msg.id],
+                )
+                .map_err(|e| format!("updating cached message location: {e}"))?;
+                conn.execute(
+                    "UPDATE mailboxes SET last_uid = MAX(last_uid, ?1), updated_at = datetime('now') WHERE id = ?2",
+                    rusqlite::params![new_uid as i64, dest_mailbox_id],
+                )
+                .map_err(|e| format!("updating destination mailbox: {e}"))?;
+            }
+            None => {
+                // Server move failed and the message isn't in the
+                // destination either: surface the real error and keep the
+                // cached row so the user can retry.
+                if let Some(e) = &copy_error {
+                    return Err(e.clone());
+                }
+                conn.execute(
+                    "DELETE FROM messages WHERE id = ?1",
+                    rusqlite::params![msg.id],
+                )
+                .map_err(|e| format!("removing cached message: {e}"))?;
+            }
+        }
+    }
+
+    let label = match target_folder.as_str() {
+        "trash" => "Trash",
+        "archive" => "Archive",
+        "inbox" => "Inbox",
+        "sent" => "Sent",
+        "drafts" => "Drafts",
+        other => other,
+    };
+    Ok(format!("Moved to {label}"))
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -2402,6 +3546,8 @@ mod tests {
             date: None,
             timestamp: Some(uid as i64),
             unread: true,
+            flagged: false,
+            flagged_only: false,
         };
         let count = |conn: &rusqlite::Connection| -> i64 {
             conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
@@ -2410,31 +3556,65 @@ mod tests {
 
         // First sync: 2 new messages, last_uid advances to 11.
         let (fetched, last) =
-            apply_sync_to_cache(&conn, &account, Some(111), 2, &[header(10), header(11)])
+            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 2, &[header(10), header(11)], None)
                 .expect("apply first sync");
         assert_eq!((fetched, last), (2, 11));
         assert_eq!(count(&conn), 2);
 
         // Re-applying the same UIDs dedupes (upsert), last_uid unchanged.
         let (fetched, last) =
-            apply_sync_to_cache(&conn, &account, Some(111), 2, &[header(10), header(11)])
+            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 2, &[header(10), header(11)], None)
                 .expect("apply duplicate sync");
         assert_eq!((fetched, last), (2, 11));
         assert_eq!(count(&conn), 2);
 
         // Incremental: one newer UID.
         let (fetched, last) =
-            apply_sync_to_cache(&conn, &account, Some(111), 3, &[header(12)])
+            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 3, &[header(12)], None)
                 .expect("apply incremental sync");
         assert_eq!((fetched, last), (1, 12));
         assert_eq!(count(&conn), 3);
 
         // UIDVALIDITY change resets the mailbox cache.
         let (fetched, last) =
-            apply_sync_to_cache(&conn, &account, Some(222), 1, &[header(20)])
+            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(222), 1, &[header(20)], None)
                 .expect("apply after uidvalidity reset");
         assert_eq!((fetched, last), (1, 20));
         assert_eq!(count(&conn), 1);
+    }
+
+    #[test]
+    fn badge_overlay_renders_disc_number_and_transparent_corner() {
+        let px = super::badge_rgba(3);
+        assert_eq!(px.len(), 48 * 48 * 4);
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 48 + x) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        assert_eq!(at(47, 0), [0, 0, 0, 0], "corner stays transparent");
+        assert_eq!(at(24, 8), [233, 79, 55, 255], "disc is accent red");
+        assert!(
+            (0..48).any(|y| (0..48).any(|x| at(x, y) == [0, 0, 0, 255])),
+            "black digit pixels exist"
+        );
+        // 150 caps to "99+" — still a valid same-size buffer.
+        assert_eq!(super::badge_rgba(150).len(), px.len());
+
+        // Padding: the number's dark pixels (two-digit worst case) stay
+        // well inside the disc, clear of its edge.
+        let px2 = super::badge_rgba(81);
+        for y in 0..48usize {
+            for x in 0..48usize {
+                let i = (y * 48 + x) * 4;
+                let (r, g, b, a) = (px2[i], px2[i + 1], px2[i + 2], px2[i + 3]);
+                if a > 0 && r < 60 && g < 60 && b < 60 {
+                    assert!(
+                        (1..47).contains(&x) && (1..47).contains(&y),
+                        "digit pixel at ({x}, {y}) too close to disc edge"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2492,6 +3672,62 @@ mod tests {
         assert_eq!(parsed.attachments[0].filename, "notes.txt");
         assert_eq!(parsed.attachments[0].bytes, b"hello");
     }
+
+    #[test]
+    fn fts_index_tracks_inserts_updates_and_deletes() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch(super::ACCOUNTS_SCHEMA)
+            .expect("create schema");
+        conn.execute(
+            "INSERT INTO accounts (id, provider, email, display_name, imap_host, imap_port, \
+             imap_security, smtp_host, smtp_port, smtp_security, imap_username, smtp_username, \
+             preset_variant, auth_type, color) VALUES (1, 'gmail', 'a@example.com', '', \
+             'imap.gmail.com', 993, 'implicit-tls', 'smtp.gmail.com', 465, 'implicit-tls', \
+             'a@example.com', 'a@example.com', '', 'oauth2', '#fff')",
+            [],
+        )
+        .expect("insert account");
+        conn.execute(
+            "INSERT INTO mailboxes (id, account_id, name, folder) VALUES (1, 1, 'INBOX', 'inbox')",
+            [],
+        )
+        .expect("insert mailbox");
+        let insert = |subject: &str, body: Option<&str>| {
+            conn.execute(
+                "INSERT INTO messages (account_id, mailbox_id, uid, subject, from_name, from_addr, body_text) \
+                 VALUES (1, 1, ?1, ?2, 'Sender', 's@example.com', ?3)",
+                rusqlite::params![subject.len() as i64, subject, body],
+            )
+            .expect("insert message");
+            conn.last_insert_rowid()
+        };
+        let id1 = insert("Quarterly zebra report", Some("numbers and charts"));
+        let _id2 = insert("Hello there", Some("a friendly note"));
+
+        let hits = |term: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?1",
+                rusqlite::params![format!("\"{term}\"*")],
+                |r| r.get(0),
+            )
+            .expect("fts match")
+        };
+        assert_eq!(hits("zebra"), 1);
+        assert_eq!(hits("friendly"), 1);
+        assert_eq!(hits("absent"), 0);
+
+        // Body update re-indexes, delete removes the entry (via triggers).
+        conn.execute(
+            "UPDATE messages SET body_text = 'zebras everywhere' WHERE id = ?1",
+            rusqlite::params![id1],
+        )
+        .expect("update body");
+        assert_eq!(hits("charts"), 0);
+        assert_eq!(hits("zebras"), 1);
+        conn.execute("DELETE FROM messages WHERE id = ?1", rusqlite::params![id1])
+            .expect("delete message");
+        assert_eq!(hits("zebras"), 0);
+    }
 }
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
@@ -2505,10 +3741,70 @@ pub fn run() {
             std::fs::create_dir_all(&dir).expect("create app data dir");
             let conn = rusqlite::Connection::open(dir.join("one-mail.db"))
                 .expect("open one-mail.db");
+            let fts_existed: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'messages_fts'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n > 0)
+                .unwrap_or(false);
             conn.execute_batch(ACCOUNTS_SCHEMA).expect("create accounts schema");
+            // Phase 5 migrations for databases created before the new columns.
+            if !table_has_column(&conn, "mailboxes", "folder").unwrap_or(true) {
+                conn.execute(
+                    "ALTER TABLE mailboxes ADD COLUMN folder TEXT NOT NULL DEFAULT 'inbox'",
+                    [],
+                )
+                .expect("add mailboxes.folder");
+            }
+            if !table_has_column(&conn, "messages", "is_flagged").unwrap_or(true) {
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN is_flagged INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .expect("add messages.is_flagged");
+            }
+            if !table_has_column(&conn, "messages", "flagged_only").unwrap_or(true) {
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN flagged_only INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .expect("add messages.flagged_only");
+                // One-time backfill: flagged rows fetched before this column
+                // existed that sit outside the newest-50 window of their
+                // mailbox are window-external extras — hide them from folder
+                // lists (they still show in Starred/Search).
+                let _ = conn.execute(
+                    "UPDATE messages SET flagged_only = 1 \
+                     WHERE is_flagged = 1 AND ( \
+                     SELECT COUNT(*) FROM messages m2 \
+                     WHERE m2.mailbox_id = messages.mailbox_id \
+                     AND (m2.timestamp > messages.timestamp \
+                     OR (m2.timestamp = messages.timestamp AND m2.id > messages.id)) \
+                     ) >= 50",
+                    [],
+                );
+            }
+            if !fts_existed {
+                let _ = conn.execute(
+                    "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
+                    [],
+                );
+            }
             app.manage(DbState {
                 conn: Mutex::new(conn),
             });
+            app.manage(WatchState {
+                started: Mutex::new(std::collections::HashSet::new()),
+            });
+            // Force the window (title bar / Alt+Tab / taskbar) to use the
+            // bundled real app icon instead of any dev/exe-resource default.
+            if let Some(icon) = app.default_window_icon().cloned() {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_icon(icon);
+                }
+            }
             Ok(())
         })
         .manage(AppState {
@@ -2530,9 +3826,15 @@ pub fn run() {
             test_connection_account,
             fetch_all_headers,
             get_cached_messages,
+            get_unread_counts,
+            search_messages,
             sync_all_accounts,
             fetch_message_detail,
             set_message_read,
+            set_message_flagged,
+            move_message,
+            start_live_watchers,
+            set_taskbar_badge,
             save_attachment,
             send_email
         ])

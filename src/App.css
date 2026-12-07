@@ -909,7 +909,7 @@ button:disabled {
 
 .message-row {
   display: grid;
-  grid-template-columns: 26px 190px minmax(0, 1fr) 92px;
+  grid-template-columns: 26px 190px minmax(0, 1fr) 28px 92px;
   align-items: baseline;
   column-gap: 14px;
   padding: 13px 4px;
@@ -1013,6 +1013,52 @@ button:disabled {
 .message-snippet {
   font-weight: 400;
   color: var(--muted);
+}
+
+/* Phase 5: per-row star toggle + unread badges */
+.row-star {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  color: var(--faint);
+  border-radius: 6px;
+  align-self: center;
+}
+
+.row-star .row-star-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.row-star:hover {
+  color: var(--accent);
+  background: rgba(246, 247, 235, 0.08);
+}
+
+.row-star.flagged {
+  color: var(--accent);
+}
+
+.row-star.flagged .row-star-icon path {
+  fill: currentColor;
+}
+
+.account-unread {
+  margin-left: 8px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.menu-unread {
+  margin-left: auto;
+  padding-left: 14px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
 }
 
 /* Reading pane fills the available main-area height so the message uses
@@ -1246,7 +1292,7 @@ button:disabled {
   }
 
   .message-row {
-    grid-template-columns: 22px 150px minmax(0, 1fr) 80px;
+    grid-template-columns: 22px 150px minmax(0, 1fr) 26px 80px;
   }
 
   .search-box {
@@ -1297,7 +1343,7 @@ button:disabled {
   }
 
   .message-row {
-    grid-template-columns: 20px minmax(0, 1fr) 74px;
+    grid-template-columns: 20px minmax(0, 1fr) 26px 74px;
   }
 
   .message-sender {

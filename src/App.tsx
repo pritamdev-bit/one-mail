@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { marked } from "marked";
 import "./App.css";
@@ -48,6 +49,9 @@ interface UnifiedMessage {
   timestamp: number | null;
   unread: boolean;
   snippet: string | null;
+  folder: string; // logical folder: "inbox" | "sent" | "drafts" | "trash" | "archive"
+  mailbox: string; // server mailbox name, e.g. "[Gmail]/Sent Mail"
+  flagged: boolean;
 }
 
 interface AttachmentInfo {
@@ -70,6 +74,8 @@ interface MessageDetail {
   date: string | null;
   timestamp: number | null;
   isRead: boolean;
+  flagged: boolean;
+  folder: string;
   messageIdHeader: string | null;
   bodyText: string | null;
   bodyHtml: string | null;
@@ -95,6 +101,11 @@ interface SyncAllResult {
   errors: AccountFetchError[];
 }
 
+interface AccountUnreadCount {
+  accountId: number;
+  unread: number;
+}
+
 type ToastKind = "success" | "info" | "error";
 
 interface Toast {
@@ -104,12 +115,14 @@ interface Toast {
   leaving?: boolean;
 }
 
-type TabId = "inbox" | "starred" | "sent" | "drafts";
+type TabId = "inbox" | "starred" | "sent" | "drafts" | "trash" | "archive";
 const TABS: { id: TabId; label: string }[] = [
   { id: "inbox", label: "Inbox" },
   { id: "starred", label: "Starred" },
   { id: "sent", label: "Sent" },
   { id: "drafts", label: "Drafts" },
+  { id: "trash", label: "Trash" },
+  { id: "archive", label: "Archive" },
 ];
 
 const SETUP_STEPS: Record<string, string> = {
@@ -284,6 +297,22 @@ function RefreshIcon() {
     >
       <path d="M21 12a9 9 0 1 1-2.6-6.3" />
       <path d="M21 3v6h-6" />
+    </svg>
+  );
+}
+
+function StarIcon() {
+  return (
+    <svg
+      className="inline-icon row-star-icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z" />
     </svg>
   );
 }
@@ -472,6 +501,8 @@ function App() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [messages, setMessages] = useState<UnifiedMessage[]>([]);
+  // Per-account INBOX unread counts (Phase 5): sidebar badges + title total.
+  const [unreadCounts, setUnreadCounts] = useState<AccountUnreadCount[]>([]);
   const [fetchErrors, setFetchErrors] = useState<AccountFetchError[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -596,6 +627,7 @@ function App() {
   const [selectedMessageId, setSelectedMessageId] = useState<number | null>(null);
   const [detail, setDetail] = useState<MessageDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false); // move/star in reading pane
   const [savingIndex, setSavingIndex] = useState<number | null>(null);
   const [savedPaths, setSavedPaths] = useState<Record<number, string>>({});
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
@@ -615,17 +647,59 @@ function App() {
 
   const syncInFlightRef = useRef(false);
 
-  // Cache-first: accounts/presets + whatever is already in SQLite (instant,
-  // works offline). The background sync below refreshes it.
+  const loadUnreadCounts = useCallback(async () => {
+    try {
+      setUnreadCounts(await invoke<AccountUnreadCount[]>("get_unread_counts"));
+    } catch {
+      // Counts are a nicety; the title falls back to 0 until the next load.
+    }
+  }, []);
+
+  // Folder/search-aware list source (Phase 5): the backend scopes by logical
+  // folder (active tab) + account, and searches the FTS5 index when a query
+  // is present. Reads tab/account/search from refs so a reload started by an
+  // older closure (e.g. a background sync finishing late) can never repaint
+  // the previous tab's list over the current one; a sequence guard drops
+  // out-of-order responses when reloads overlap.
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+  const reloadSeqRef = useRef(0);
+  const reloadMessages = useCallback(async () => {
+    const seq = ++reloadSeqRef.current;
+    const q = searchQueryRef.current.trim();
+    const scope = {
+      accountId: accountFilterRef.current ?? undefined,
+      folder: activeTabRef.current,
+      // Starred can hold years of flagged mail — don't cap it at the
+      // recent-window size used for folder lists.
+      limit: activeTabRef.current === "starred" ? 1000 : 200,
+    };
+    const list = q
+      ? await invoke<UnifiedMessage[]>("search_messages", { ...scope, query: q })
+      : await invoke<UnifiedMessage[]>("get_cached_messages", scope);
+    if (seq === reloadSeqRef.current) {
+      setMessages(list);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reloadMessages().catch(() => {
+      // Startup loadAll surfaces real errors; ignore transient ones here.
+    });
+  }, [activeTab, accountFilter, searchQuery, reloadMessages]);
+
+  // Cache-first: accounts/presets/unread counts + the scoped message list,
+  // all from SQLite (instant, works offline). The network sync below
+  // refreshes everything. Also (idempotently) starts IDLE watchers.
   const loadAccountsAndCache = useCallback(async () => {
-    const [accs, pres, cached] = await Promise.all([
+    const [accs, pres] = await Promise.all([
       invoke<Account[]>("list_accounts"),
       invoke<ProviderPreset[]>("list_provider_presets"),
-      invoke<UnifiedMessage[]>("get_cached_messages", { limit: 200 }),
     ]);
     setAccounts(accs);
     setPresets(pres);
-    setMessages(cached);
     if (!initializedRef.current && accs.length > 0) {
       initializedRef.current = true;
       selectAccount(accs[0].id);
@@ -635,40 +709,73 @@ function App() {
     ) {
       selectAccount(accs[0]?.id ?? null);
     }
-  }, [selectAccount]);
+    await Promise.all([reloadMessages(), loadUnreadCounts()]);
+    void invoke("start_live_watchers").catch(() => {
+      // Live updates are best-effort; manual Refresh always works.
+    });
+  }, [selectAccount, reloadMessages, loadUnreadCounts]);
 
-  // Network sync (UID-delta into SQLite), then re-read the cache.
-  const syncAndReload = useCallback(async () => {
-    if (syncInFlightRef.current) return;
-    syncInFlightRef.current = true;
-    setLoading(true);
-    setError(null);
-    setSyncStatus("Syncing accounts…");
-    try {
-      const result = await invoke<SyncAllResult>("sync_all_accounts", {
-        limit: 50,
-      });
-      setFetchErrors(result.errors);
-      await loadAccountsAndCache();
-      const total = result.synced.reduce((n, s) => n + s.fetched, 0);
-      if (result.errors.length === 0) {
-        setSyncStatus(
-          total > 0
-            ? `Synced ${total} new message${total === 1 ? "" : "s"}.`
-            : "Inbox is up to date.",
-        );
-      } else {
-        setSyncStatus(
-          `Sync finished with errors — ${result.errors.length} account(s) need attention.`,
-        );
+  // Network sync (UID-delta into SQLite), then re-read the cache. Silent
+  // mode (IDLE-triggered) skips the spinner/status line so live arrivals
+  // never flash UI chrome.
+  const syncAndReload = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (syncInFlightRef.current) return;
+      const silent = opts?.silent ?? false;
+      syncInFlightRef.current = true;
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+        setSyncStatus("Syncing accounts…");
       }
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setLoading(false);
-      syncInFlightRef.current = false;
-    }
-  }, [loadAccountsAndCache]);
+      try {
+        const result = await invoke<SyncAllResult>("sync_all_accounts", {
+          limit: 50,
+        });
+        setFetchErrors(result.errors);
+        await loadAccountsAndCache();
+        if (!silent) {
+          const total = result.synced.reduce((n, s) => n + s.fetched, 0);
+          if (result.errors.length === 0) {
+            setSyncStatus(
+              total > 0
+                ? `Synced ${total} new message${total === 1 ? "" : "s"}.`
+                : "Inbox is up to date.",
+            );
+          } else {
+            setSyncStatus(
+              `Sync finished with errors — ${result.errors.length} account(s) need attention.`,
+            );
+          }
+        }
+      } catch (e) {
+        if (!silent) setError(String(e));
+      } finally {
+        if (!silent) setLoading(false);
+        syncInFlightRef.current = false;
+      }
+    },
+    [loadAccountsAndCache],
+  );
+
+  // Live updates: the backend IDLE watchers emit "mail-changed" when the
+  // server reports new mail; re-sync silently (delta only, so cheap).
+  const syncRef = useRef(syncAndReload);
+  syncRef.current = syncAndReload;
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen("mail-changed", () => {
+      void syncRef.current({ silent: true });
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Startup/actions: show cache instantly, then sync in the background.
   const loadAll = useCallback(async () => {
@@ -816,17 +923,18 @@ function App() {
         messageId: m.id,
       });
       setDetail(d);
-      if (!d.isRead) {
-        setMessages((prev) =>
-          prev.map((x) => (x.id === m.id ? { ...x, unread: false } : x)),
-        );
-      }
+      // Opening marks the message read on the server (backend), so reflect
+      // that in the row + unread counts right away.
+      setMessages((prev) =>
+        prev.map((x) => (x.id === m.id ? { ...x, unread: false } : x)),
+      );
+      void loadUnreadCounts();
     } catch (e) {
       setError(String(e));
     } finally {
       setDetailLoading(false);
     }
-  }, []);
+  }, [loadUnreadCounts]);
 
   const closeDetail = useCallback(async () => {
     setSelectedMessageId(null);
@@ -848,10 +956,67 @@ function App() {
       setMessages((prev) =>
         prev.map((x) => (x.id === detail.id ? { ...x, unread: !next } : x)),
       );
+      void loadUnreadCounts();
     } catch (e) {
       setError(String(e));
     }
-  }, [detail]);
+  }, [detail, loadUnreadCounts]);
+
+  // Phase 5: star/unstar from the reading pane or a list row.
+  const toggleFlagged = useCallback(
+    async (target: { id: number; flagged: boolean }) => {
+      const next = !target.flagged;
+      try {
+        await invoke("set_message_flagged", {
+          messageId: target.id,
+          isFlagged: next,
+        });
+        setMessages((prev) =>
+          prev.map((x) => (x.id === target.id ? { ...x, flagged: next } : x)),
+        );
+        setDetail((prev) =>
+          prev && prev.id === target.id ? { ...prev, flagged: next } : prev,
+        );
+        if (activeTab === "starred" && !next) {
+          setMessages((prev) => prev.filter((x) => x.id !== target.id));
+        }
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [activeTab],
+  );
+
+  // Phase 5: archive / delete / restore from the reading pane. On success
+  // the message leaves this view (toast confirms where it went).
+  const moveSelected = useCallback(
+    async (targetFolder: string) => {
+      if (!detail || actionBusy) return;
+      if (
+        targetFolder === "expunge" &&
+        !window.confirm("Permanently delete this message? This cannot be undone.")
+      ) {
+        return;
+      }
+      setActionBusy(true);
+      setError(null);
+      try {
+        const msg = await invoke<string>("move_message", {
+          messageId: detail.id,
+          targetFolder,
+        });
+        pushToast("success", msg);
+        setSelectedMessageId(null);
+        setDetail(null);
+        await loadAccountsAndCache();
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [detail, actionBusy, loadAccountsAndCache, pushToast],
+  );
 
   const saveAttachment = useCallback(
     async (att: AttachmentInfo) => {
@@ -917,6 +1082,7 @@ function App() {
   const navigateToAccount = useCallback(
     (id: number | null) => {
       selectAccount(id);
+      setActiveTab("inbox");
       setSelectedMessageId(null);
       setDetail(null);
       setError(null);
@@ -938,30 +1104,41 @@ function App() {
 
   const selectedAccount = accounts.find((a) => a.id === accountFilter) ?? null;
 
+  // INBOX unread total for the selected account (or all accounts), from the
+  // backend counts query — accurate even when the loaded list is paged.
   const unreadCount = useMemo(
     () =>
-      messages.filter(
-        (m) => m.unread && (accountFilter === null || m.accountId === accountFilter),
-      ).length,
-    [messages, accountFilter],
+      accountFilter === null
+        ? unreadCounts.reduce((n, c) => n + c.unread, 0)
+        : (unreadCounts.find((c) => c.accountId === accountFilter)?.unread ?? 0),
+    [unreadCounts, accountFilter],
   );
 
-  const filteredMessages = useMemo(() => {
-    if (activeTab !== "inbox") return [];
-    let list = messages;
-    if (accountFilter !== null) list = list.filter((m) => m.accountId === accountFilter);
-    if (unreadOnly) list = list.filter((m) => m.unread);
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      list = list.filter((m) =>
-        [m.subject, m.fromName ?? "", m.fromAddr ?? "", m.email]
-          .join(" ")
-          .toLowerCase()
-          .includes(q),
-      );
-    }
-    return list;
-  }, [messages, activeTab, accountFilter, unreadOnly, searchQuery]);
+  const unreadFor = useCallback(
+    (id: number) =>
+      unreadCounts.find((c) => c.accountId === id)?.unread ?? 0,
+    [unreadCounts],
+  );
+
+  // WhatsApp-style taskbar badge: total INBOX unread across ALL accounts,
+  // regardless of which account is selected in the UI.
+  const totalUnread = useMemo(
+    () => unreadCounts.reduce((n, c) => n + c.unread, 0),
+    [unreadCounts],
+  );
+  useEffect(() => {
+    void invoke("set_taskbar_badge", { count: totalUnread }).catch(() => {
+      // Badge APIs are platform-specific (Windows overlay / macOS dock);
+      // unsupported platforms simply skip it.
+    });
+  }, [totalUnread]);
+
+  // Folder/account/search scoping happens in the backend (reloadMessages);
+  // only the unread-only Filter toggle is applied here.
+  const filteredMessages = useMemo(
+    () => (unreadOnly ? messages.filter((m) => m.unread) : messages),
+    [messages, unreadOnly],
+  );
 
   const grouped = useMemo(() => {
     const groups: { label: string; items: UnifiedMessage[] }[] = [];
@@ -1050,6 +1227,11 @@ function App() {
                           title={a.email}
                         >
                           {a.displayName || a.email}
+                          {unreadFor(a.id) > 0 && (
+                            <span className="account-unread">
+                              {unreadFor(a.id)} unread
+                            </span>
+                          )}
                         </button>
                         <div className="account-actions">
                           <button
@@ -1290,6 +1472,9 @@ function App() {
                         aria-hidden
                       />
                       {a.email}
+                      {unreadFor(a.id) > 0 && (
+                        <span className="menu-unread">{unreadFor(a.id)} unread</span>
+                      )}
                       <span className="menu-provider">{a.provider}</span>
                     </button>
                   ))}
@@ -1376,28 +1561,25 @@ function App() {
             <p className="status-line">Connecting to your accounts…</p>
           )}
 
-          {!loading && activeTab !== "inbox" && (
-            <p className="empty-state">
-              Nothing here yet — only the Inbox syncs in this phase. Folders
-              like {activeTabLabel} arrive in Phase 5.
-            </p>
-          )}
-
-          {!loading && activeTab === "inbox" && accounts.length === 0 && (
+          {!loading && selectedMessageId === null && accounts.length === 0 && (
             <p className="empty-state">
               Add an account (bottom-left) to see your unified inbox here.
             </p>
           )}
 
           {!loading &&
-            activeTab === "inbox" &&
+            selectedMessageId === null &&
             accounts.length > 0 &&
             filteredMessages.length === 0 &&
             !error && (
               <p className="empty-state">
-                {searchQuery || unreadOnly
+                {searchQuery.trim() || unreadOnly
                   ? "No messages match the current search/filter."
-                  : "No messages to show yet."}
+                  : activeTab === "starred"
+                    ? "No starred messages yet — click the ☆ on any message to star it."
+                    : activeTab === "inbox"
+                      ? "No messages to show yet."
+                      : `No messages in ${activeTabLabel} yet.`}
               </p>
             )}
 
@@ -1435,6 +1617,57 @@ function App() {
                     >
                       {detail.isRead ? "Mark unread" : "Mark read"}
                     </button>
+                    <button
+                      type="button"
+                      className={`btn${detail.flagged ? " active" : ""}`}
+                      aria-pressed={detail.flagged}
+                      disabled={actionBusy}
+                      onClick={() => void toggleFlagged(detail)}
+                    >
+                      {detail.flagged ? "Unstar" : "Star"}
+                    </button>
+                    {detail.folder === "inbox" && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={actionBusy}
+                        onClick={() => void moveSelected("archive")}
+                      >
+                        Archive
+                      </button>
+                    )}
+                    {(detail.folder === "trash" || detail.folder === "archive") && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={actionBusy}
+                        onClick={() => void moveSelected("inbox")}
+                      >
+                        Restore to Inbox
+                      </button>
+                    )}
+                    {detail.folder === "trash" ? (
+                      <button
+                        type="button"
+                        className="btn accent-btn"
+                        disabled={actionBusy}
+                        onClick={() => void moveSelected("expunge")}
+                      >
+                        Delete permanently
+                      </button>
+                    ) : (
+                      detail.folder !== "sent" &&
+                      detail.folder !== "drafts" && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={actionBusy}
+                          onClick={() => void moveSelected("trash")}
+                        >
+                          Delete
+                        </button>
+                      )
+                    )}
                   </>
                 )}
               </div>
@@ -1522,14 +1755,13 @@ function App() {
               )}
             </section>
           ) : (
-            activeTab === "inbox" &&
             grouped.map((g) => (
               <section key={g.label} className="day-group">
                 <h2>{g.label}</h2>
                 <ul className="message-list">
-                  {g.items.map((m, i) => (
+                  {g.items.map((m) => (
                     <li
-                      key={`${m.accountId}-${m.uid ?? i}`}
+                      key={m.id}
                       className={m.unread ? "message-row unread" : "message-row"}
                       title={`${m.provider} · ${m.email}`}
                       tabIndex={0}
@@ -1549,6 +1781,19 @@ function App() {
                           <span className="message-snippet"> — {m.snippet}</span>
                         )}
                       </span>
+                      <button
+                        type="button"
+                        className={m.flagged ? "row-star flagged" : "row-star"}
+                        title={m.flagged ? "Unstar" : "Star"}
+                        aria-label={m.flagged ? "Unstar message" : "Star message"}
+                        aria-pressed={m.flagged}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void toggleFlagged(m);
+                        }}
+                      >
+                        <StarIcon />
+                      </button>
                       <span className="message-date">{rowDate(m.date)}</span>
                     </li>
                   ))}
