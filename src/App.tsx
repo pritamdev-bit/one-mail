@@ -932,6 +932,23 @@ function App() {
     };
   }, [reloadMessages, loadUnreadCounts]);
 
+  // Background mark-read (prefetched mail opened) landed in the cache —
+  // refresh unread counts/badge.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen("read-changed", () => {
+      void loadUnreadCounts();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [loadUnreadCounts]);
+
   // "Copy code" button on a notification toast -> clipboard done (backend).
   useEffect(() => {
     let unlisten: (() => void) | undefined;

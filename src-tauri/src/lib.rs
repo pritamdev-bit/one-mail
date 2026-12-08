@@ -3269,6 +3269,31 @@ async fn fetch_raw_message(
     Ok((raw, marked))
 }
 
+/// Sets \Seen on the server for one cached message (best-effort helper for
+/// the cached-body open path — hover-prefetch caches bodies WITHOUT
+/// marking read, so an actual open must catch up here).
+async fn mark_seen_on_server(
+    account: &Account,
+    secret: &str,
+    msg: &CachedMessage,
+) -> Result<(), String> {
+    let mut session = account_imap_session(account, secret).await?;
+    session
+        .select(&msg.mailbox_name)
+        .await
+        .map_err(|e| format!("SELECT {} failed: {e}", msg.mailbox_name))?;
+    let stream = session
+        .uid_store(msg.uid.to_string(), "+FLAGS.SILENT (\\Seen)")
+        .await
+        .map_err(|e| format!("UID STORE failed: {e}"))?;
+    let _ = stream
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|e| format!("UID STORE stream: {e}"))?;
+    let _ = session.logout().await;
+    Ok(())
+}
+
 fn build_detail(
     account: &Account,
     msg: &CachedMessage,
@@ -3308,20 +3333,47 @@ fn build_detail(
 /// read on the server (normal open); hover-prefetch passes false so merely
 /// hovering a row never changes read state.
 async fn fetch_detail_inner(
-    db: &DbState,
+    app: &tauri::AppHandle,
     message_id: i64,
     mark_read: bool,
 ) -> Result<MessageDetail, String> {
-    let (account, msg) = load_message_and_account(db, message_id)?;
+    use tauri::Manager as _;
+    let db = app.state::<DbState>();
+    let (account, msg) = load_message_and_account(&db, message_id)?;
 
     if (msg.body_text.is_some() || msg.body_html.is_some()) && !msg.has_attachments {
+        // Cached body — but hover-prefetch caches bodies WITHOUT reading, so
+        // an actual open must still mark it read. Do that in the BACKGROUND
+        // (optimistic now_read): awaiting the server round-trip here would
+        // defeat the instant open the cache exists for.
+        let mut now_read = msg.is_read;
+        if mark_read && !msg.is_read {
+            now_read = true;
+            if let Ok(secret) = get_secret(account.id) {
+                let app2 = app.clone();
+                let account2 = account.clone();
+                let msg2 = msg.clone();
+                tokio::spawn(async move {
+                    if mark_seen_on_server(&account2, &secret, &msg2).await.is_ok() {
+                        if let Ok(conn) = app2.state::<DbState>().conn.lock() {
+                            let _ = conn.execute(
+                                "UPDATE messages SET is_read = 1 WHERE id = ?1",
+                                rusqlite::params![msg2.id],
+                            );
+                        }
+                        use tauri::Emitter as _;
+                        let _ = app2.emit("read-changed", account2.id);
+                    }
+                });
+            }
+        }
         return Ok(build_detail(
             &account,
             &msg,
             msg.body_text.clone(),
             msg.body_html.clone(),
             msg.snippet.clone(),
-            msg.is_read,
+            now_read,
             Vec::new(),
         ));
     }
@@ -3372,20 +3424,20 @@ async fn fetch_detail_inner(
 
 #[tauri::command]
 async fn fetch_message_detail(
-    db: tauri::State<'_, DbState>,
+    app: tauri::AppHandle,
     message_id: i64,
 ) -> Result<MessageDetail, String> {
-    fetch_detail_inner(&db, message_id, true).await
+    fetch_detail_inner(&app, message_id, true).await
 }
 
 /// Hover-prefetch: fetch + cache the body WITHOUT marking read, so the
 /// subsequent click opens instantly from cache.
 #[tauri::command]
 async fn prefetch_message_detail(
-    db: tauri::State<'_, DbState>,
+    app: tauri::AppHandle,
     message_id: i64,
 ) -> Result<MessageDetail, String> {
-    fetch_detail_inner(&db, message_id, false).await
+    fetch_detail_inner(&app, message_id, false).await
 }
 
 /// Sets the \Seen flag on the server and in the local cache.
