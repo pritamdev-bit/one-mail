@@ -857,7 +857,7 @@ button:disabled {
 
 .search-box input {
   width: 100%;
-  padding: 11px 14px 11px 40px;
+  padding: 11px 34px 11px 40px;
   background: var(--search-bg);
   border: none;
   border-radius: 2px;
@@ -868,6 +868,26 @@ button:disabled {
 
 .search-box input::placeholder {
   color: var(--muted);
+}
+
+.search-clear {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  border-radius: 50%;
+}
+
+.search-clear:hover {
+  color: var(--accent);
+  background: rgba(246, 247, 235, 0.08);
 }
 
 .content {

@@ -708,18 +708,6 @@ function App() {
   // Hover-prefetch (like Next.js link prefetching): ids already prefetched
   // this session, plus the pending dwell timer.
   const prefetchedRef = useRef<Set<number>>(new Set());
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-
-  // The native clear (×) button on type=search fires a `search` event, not
-  // React's onChange: without listening for it, the app keeps the old query
-  // (and its empty results) while the box looks cleared.
-  useEffect(() => {
-    const el = searchInputRef.current;
-    if (!el) return;
-    const handler = () => setSearchQuery(el.value);
-    el.addEventListener("search", handler);
-    return () => el.removeEventListener("search", handler);
-  }, []);
   const prefetchTimerRef = useRef<number | null>(null);
   // A refresh requested while a sync is already in flight must not vanish:
   // remember it and run it as soon as the current sync finishes.
@@ -745,23 +733,41 @@ function App() {
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
   const reloadSeqRef = useRef(0);
-  const reloadMessages = useCallback(async () => {
-    const seq = ++reloadSeqRef.current;
-    const q = searchQueryRef.current.trim();
-    const scope = {
-      accountId: accountFilterRef.current ?? undefined,
-      folder: activeTabRef.current,
-      // Starred can hold years of flagged mail — don't cap it at the
-      // recent-window size used for folder lists.
-      limit: activeTabRef.current === "starred" ? 1000 : 200,
-    };
-    const list = q
-      ? await invoke<UnifiedMessage[]>("search_messages", { ...scope, query: q })
-      : await invoke<UnifiedMessage[]>("get_cached_messages", scope);
-    if (seq === reloadSeqRef.current) {
-      setMessages(list);
-    }
-  }, []);
+  const reloadMessages = useCallback(
+    async (overrides?: {
+      query?: string;
+      folder?: TabId;
+      accountId?: number | null;
+    }) => {
+      const seq = ++reloadSeqRef.current;
+      const folder = overrides?.folder ?? activeTabRef.current;
+      const q = (overrides?.query ?? searchQueryRef.current).trim();
+      const scope = {
+        accountId: (overrides?.accountId ?? accountFilterRef.current) ?? undefined,
+        folder,
+        // Starred can hold years of flagged mail — don't cap it at the
+        // recent-window size used for folder lists.
+        limit: folder === "starred" ? 1000 : 200,
+      };
+      const list = q
+        ? await invoke<UnifiedMessage[]>("search_messages", { ...scope, query: q })
+        : await invoke<UnifiedMessage[]>("get_cached_messages", scope);
+      if (seq === reloadSeqRef.current) {
+        setMessages(list);
+      }
+    },
+    [],
+  );
+
+  const clearSearch = useCallback(() => {
+    setSearchQuery("");
+    // Reload synchronously with the cleared query instead of relying only
+    // on the effect below: this guarantees the unfiltered folder list is
+    // requested even if the input's native clear path never fires onChange.
+    void reloadMessages({ query: "" }).catch(() => {
+      // The effect following the state change retries the same reload.
+    });
+  }, [reloadMessages]);
 
   useEffect(() => {
     void reloadMessages().catch(() => {
@@ -1891,16 +1897,26 @@ function App() {
             <div className="search-box">
               <SearchIcon />
               <input
-                ref={searchInputRef}
-                type="search"
+                type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.currentTarget.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Escape") setSearchQuery("");
+                  if (e.key === "Escape") clearSearch();
                 }}
                 placeholder="Search mail"
                 aria-label="Search mail"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="search-clear"
+                  aria-label="Clear search"
+                  title="Clear search"
+                  onClick={clearSearch}
+                >
+                  ✕
+                </button>
+              )}
             </div>
           </div>
         </header>
@@ -2220,7 +2236,12 @@ function App() {
             </section>
           ) : (
             grouped.map((g) => (
-              <section key={g.label} className="day-group">
+              // Key by first message id, NOT the day label: relevance-ordered
+              // search results repeat the same label (Today/Dec 6/…) in
+              // several groups, and duplicate keys corrupt React's
+              // reconciliation — the stale search DOM then survives even
+              // after the query (and the underlying list) is cleared.
+              <section key={g.items[0] ? `g-${g.items[0].id}` : g.label} className="day-group">
                 <h2>{g.label}</h2>
                 <ul className="message-list">
                   {g.items.map((m) => (
