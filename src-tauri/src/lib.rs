@@ -1304,6 +1304,30 @@ fn ensure_seed_gmail_account(conn: &rusqlite::Connection) -> Result<(), String> 
     let (preset, variant) = resolve_preset("gmail", "gmail")?;
     let (imap_username, smtp_username) = derive_usernames(&preset, &email);
 
+    // Already added manually (fresh DB + sign-in before any seed ran):
+    // adopt that row instead of inserting a duplicate. Refresh its stored
+    // secret from the seed token, then mark seeded so this runs once.
+    {
+        use rusqlite::OptionalExtension;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM accounts WHERE provider = 'gmail' AND email = ?1",
+                rusqlite::params![email],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(existing_id) = existing {
+            let _ = store_secret(existing_id, &stored.refresh_token);
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('gmail_seeded', '1')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+
     conn.execute(
         "INSERT INTO accounts (provider, email, display_name, imap_host, imap_port, \
          imap_security, smtp_host, smtp_port, smtp_security, imap_username, smtp_username, \
@@ -5302,6 +5326,42 @@ pub fn run() {
                     "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
                     [],
                 );
+            }
+            // Duplicate-account cleanup: keep the lowest id per
+            // (provider, email), remove later duplicates (+ their secrets).
+            {
+                let dup_ids: Vec<i64> = conn
+                    .prepare(
+                        "SELECT a2.id FROM accounts a1 JOIN accounts a2 \
+                         ON a1.provider = a2.provider AND a1.email = a2.email AND a2.id > a1.id",
+                    )
+                    .and_then(|mut stmt| {
+                        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                        let mut ids = Vec::new();
+                        for r in rows {
+                            ids.push(r?);
+                        }
+                        Ok(ids)
+                    })
+                    .unwrap_or_default();
+                for dup_id in &dup_ids {
+                    delete_secret(*dup_id);
+                    let _ = conn.execute(
+                        "DELETE FROM messages WHERE account_id = ?1",
+                        rusqlite::params![dup_id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM mailboxes WHERE account_id = ?1",
+                        rusqlite::params![dup_id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM accounts WHERE id = ?1",
+                        rusqlite::params![dup_id],
+                    );
+                }
+                if !dup_ids.is_empty() {
+                    eprintln!("[startup] removed {} duplicate account(s)", dup_ids.len());
+                }
             }
             // Orphan cleanup: rows whose account was deleted mid-sync by a
             // racing apply (pre-guard) — remove once at startup.
