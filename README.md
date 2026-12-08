@@ -16,7 +16,7 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 | 5 — Everyday features (IDLE, folders, search, delete/archive) | ✅ (folder sync + FTS verified live; IDLE/move UI checks pending) |
 | 6 — Outlook.com OAuth2 | 🚧 implemented, UI parked as "Coming soon" pending live Entra verification |
 | 7 — Packaging, signing, auto-update | 🚧 Windows 1.0.0 installer built (unsigned); macOS/Linux + signing pending |
-| 8 — Themes (finishing touch) | 🚧 planned |
+| 8 — Themes (finishing touch) | ✅ (Dark default, Monochrome, Light; switcher in Settings → Appearance, persisted) |
 
 ## Features (through Phase 5)
 
@@ -105,7 +105,7 @@ dev-config.example.toml   Gmail OAuth client template (copy to git-ignored dev-c
 
 - **Phase 6** — Outlook.com via Microsoft Entra OAuth2 (XOAUTH2 for IMAP + SMTP).
 - **Phase 7** — Installers, code signing/notarization, auto-update.
-- **Phase 8 (finishing touch)** — Theme system: Dark (primary, current), Monochrome, and Light (orange accent) with a persisted switcher.
+- **Phase 8 (finishing touch)** — ✅ Shipped: Dark (primary), Monochrome and Light themes, switched in Settings → Appearance and persisted across restarts (color tokens only; layout unchanged).
 
 ## Recommended IDE setup
 

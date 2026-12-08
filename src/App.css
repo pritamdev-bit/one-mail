@@ -1,6 +1,12 @@
 /* One Mail — design tokens from the approved target (2026-12-06).
    Cream #f6f7eb on black #0f0f0f, sidebar #222222, accent #e94f37,
-   IBM Plex Mono throughout. */
+   IBM Plex Mono throughout.
+
+   Phase 8: three themes swap ONLY these color tokens (data-theme on
+   <html>): Dark (primary/default), Monochrome, Light. Layout, type and
+   components are identical across themes. */
+
+/* Dark (primary) — the original theme; default when no theme is set. */
 :root {
   --bg: #0f0f0f;
   --sidebar: #222222;
@@ -8,11 +14,34 @@
   --muted: rgba(246, 247, 235, 0.62);
   --faint: rgba(246, 247, 235, 0.45);
   --accent: #e94f37;
+  /* Accent for text/icons where the fill accent would fail contrast. */
+  --accent-text: #e94f37;
+  --on-accent: #f6f7eb;
+  --danger: #ff6b5e;
   --line: rgba(246, 247, 235, 0.16);
   --panel: #222222;
   --search-bg: #222222;
   --input-bg: #0f0f0f;
+  --act-bg: #0f0f0f;
+  --act-bg-hover: #000000;
+  --form-bg: rgba(15, 15, 15, 0.55);
+  --scrim: rgba(0, 0, 0, 0.65);
+  --hover-weak: rgba(246, 247, 235, 0.03);
+  --hover-soft: rgba(246, 247, 235, 0.06);
+  --hover-med: rgba(246, 247, 235, 0.08);
+  --hover-strong: rgba(246, 247, 235, 0.1);
+  --grip: rgba(246, 247, 235, 0.18);
+  --mail-bg: #f6f7eb;
+  --email-text-bg: #101010;
+  --sb-thumb: #3d3d3d;
+  --sb-track: #0f0f0f;
+  --sb-side-thumb: #4a4a4a;
+  --sb-side-track: #222222;
+  --shadow-menu: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 18px 50px rgba(0, 0, 0, 0.55);
+  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.5);
 
+  color-scheme: dark;
   font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: calc(12px * var(--text-scale, 1));
   line-height: 1.45;
@@ -25,6 +54,82 @@
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* Monochrome — same dark layout in blacks/greys/white; no orange. The
+   accent role is neutral contrast, and unread/selected states keep their
+   dot + bold + background steps. */
+:root[data-theme="monochrome"] {
+  --bg: #0f0f0f;
+  --sidebar: #222222;
+  --text: #f2f2f2;
+  --muted: rgba(242, 242, 242, 0.62);
+  --faint: rgba(242, 242, 242, 0.45);
+  --accent: #e8e8e8;
+  --accent-text: #f2f2f2;
+  --on-accent: #111111;
+  --danger: #ffffff;
+  --line: rgba(242, 242, 242, 0.18);
+  --panel: #222222;
+  --search-bg: #222222;
+  --input-bg: #0f0f0f;
+  --act-bg: #0f0f0f;
+  --act-bg-hover: #000000;
+  --form-bg: rgba(15, 15, 15, 0.55);
+  --scrim: rgba(0, 0, 0, 0.65);
+  --hover-weak: rgba(242, 242, 242, 0.03);
+  --hover-soft: rgba(242, 242, 242, 0.06);
+  --hover-med: rgba(242, 242, 242, 0.08);
+  --hover-strong: rgba(242, 242, 242, 0.1);
+  --grip: rgba(242, 242, 242, 0.18);
+  --mail-bg: #f6f7eb;
+  --email-text-bg: #101010;
+  --sb-thumb: #3d3d3d;
+  --sb-track: #0f0f0f;
+  --sb-side-thumb: #4a4a4a;
+  --sb-side-track: #222222;
+  --shadow-menu: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 18px 50px rgba(0, 0, 0, 0.55);
+  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+/* Light (orange) — cream surfaces, white sidebar, dark text; the orange
+   accent stays for identity elements (dots, selection, chevrons, logo,
+   focus) with a darker orange for small accent text. */
+:root[data-theme="light"] {
+  --bg: #f6f7eb;
+  --sidebar: #ffffff;
+  --text: #1e1e24;
+  --muted: rgba(30, 30, 36, 0.64);
+  --faint: rgba(30, 30, 36, 0.6);
+  --accent: #e94f37;
+  --accent-text: #c13c27;
+  --on-accent: #ffffff;
+  --danger: #b3261e;
+  --line: rgba(30, 30, 36, 0.16);
+  --panel: #ffffff;
+  --search-bg: #ffffff;
+  --input-bg: #ffffff;
+  --act-bg: #efefe4;
+  --act-bg-hover: #e6e6d7;
+  --form-bg: rgba(255, 255, 255, 0.6);
+  --scrim: rgba(30, 30, 36, 0.35);
+  --hover-weak: rgba(30, 30, 36, 0.03);
+  --hover-soft: rgba(30, 30, 36, 0.05);
+  --hover-med: rgba(30, 30, 36, 0.08);
+  --hover-strong: rgba(30, 30, 36, 0.1);
+  --grip: rgba(30, 30, 36, 0.18);
+  --mail-bg: #f6f7eb;
+  --email-text-bg: #ffffff;
+  --sb-thumb: #c9c9bd;
+  --sb-track: #f6f7eb;
+  --sb-side-thumb: #d8d8cc;
+  --sb-side-track: #ffffff;
+  --shadow-menu: 0 12px 32px rgba(30, 30, 36, 0.14);
+  --shadow-modal: 0 18px 50px rgba(30, 30, 36, 0.18);
+  --shadow-toast: 0 12px 32px rgba(30, 30, 36, 0.16);
+  color-scheme: light;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -32,7 +137,7 @@
 /* Slim themed scrollbars (WebView2/Chromium + standard property) */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #3d3d3d #0f0f0f;
+  scrollbar-color: var(--sb-thumb) var(--sb-track);
 }
 
 ::-webkit-scrollbar {
@@ -41,11 +146,11 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #0f0f0f;
+  background: var(--sb-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #3d3d3d;
+  background: var(--sb-thumb);
   border-radius: 4px;
 }
 
@@ -54,21 +159,21 @@
 }
 
 ::-webkit-scrollbar-corner {
-  background: #0f0f0f;
+  background: var(--sb-track);
 }
 
-/* Sidebar sits on #222222 — its scrollbar track matches */
+/* Sidebar sits on its own surface — its scrollbar track matches */
 .sidebar-scroll {
-  scrollbar-color: #4a4a4a #222222;
+  scrollbar-color: var(--sb-side-thumb) var(--sb-side-track);
   scrollbar-gutter: stable;
 }
 
 .sidebar-scroll::-webkit-scrollbar-track {
-  background: #222222;
+  background: var(--sb-side-track);
 }
 
 .sidebar-scroll::-webkit-scrollbar-thumb {
-  background: #4a4a4a;
+  background: var(--sb-side-thumb);
 }
 
 .sidebar-scroll::-webkit-scrollbar-thumb:hover {
@@ -87,7 +192,7 @@ body {
 
 ::selection {
   background: var(--accent);
-  color: var(--text);
+  color: var(--on-accent);
 }
 
 button {
@@ -156,7 +261,7 @@ button:disabled {
   height: 100%;
   min-height: 40px;
   border-radius: 2px;
-  background: rgba(246, 247, 235, 0.18);
+  background: var(--grip);
   pointer-events: none;
   transition: background 0.15s ease;
 }
@@ -243,11 +348,11 @@ button:disabled {
 
 .sidebar.icon-only .provider-header:hover,
 .sidebar.icon-only .provider-header:focus-visible {
-  background: rgba(246, 247, 235, 0.1);
+  background: var(--hover-strong);
 }
 
 .sidebar.icon-only .compose-btn:hover:not(:disabled) {
-  background: rgba(246, 247, 235, 0.1);
+  background: var(--hover-strong);
 }
 
 .sidebar.icon-only .add-account-btn {
@@ -255,7 +360,7 @@ button:disabled {
 }
 
 .sidebar.icon-only .add-account-btn:hover:not(:disabled) {
-  background: rgba(246, 247, 235, 0.1);
+  background: var(--hover-strong);
 }
 
 .brand {
@@ -286,7 +391,7 @@ button:disabled {
   width: 100%;
   padding: 13px 16px;
   margin-bottom: 10px;
-  background: #0f0f0f;
+  background: var(--act-bg);
   color: var(--text);
   font-size: 1.1333rem;
   font-weight: 600;
@@ -298,7 +403,7 @@ button:disabled {
 }
 
 .compose-btn:hover:not(:disabled) {
-  background: #000000;
+  background: var(--act-bg-hover);
 }
 
 /* Gmail (OAuth) action inside the Add Account form — replaces Test/Add
@@ -306,7 +411,7 @@ button:disabled {
 .add-form button.google-signin-btn {
   width: 100%;
   padding: 10px 14px;
-  background: #0f0f0f;
+  background: var(--act-bg);
   color: var(--text);
   font-size: 0.9333rem;
   font-weight: 600;
@@ -354,7 +459,7 @@ button:disabled {
 }
 
 .provider-header:hover .provider-label {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .provider-icon {
@@ -408,7 +513,7 @@ button:disabled {
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--accent);
+  color: var(--accent-text);
   border: 1px solid var(--accent);
   border-radius: 999px;
   padding: 2px 8px;
@@ -480,7 +585,7 @@ button:disabled {
 }
 
 .account-action:hover:not(:disabled) {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Settings entry (gear) pinned above Add account */
@@ -500,7 +605,7 @@ button:disabled {
 }
 
 .settings-btn:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Settings page */
@@ -533,7 +638,7 @@ button:disabled {
   border: 1px solid var(--line);
   border-radius: 4px;
   margin-bottom: 8px;
-  background: rgba(246, 247, 235, 0.03);
+  background: var(--hover-weak);
   align-items: flex-start;
 }
 
@@ -572,13 +677,81 @@ button:disabled {
   cursor: pointer;
 }
 
-.setting-row input[type="checkbox"] {
+.setting-row input[type="checkbox"],
+.setting-row input[type="radio"] {
   width: 15px;
   height: 15px;
   margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
   flex: 0 0 auto;
+}
+
+/* Phase 8: theme picker (Settings → Appearance) */
+.theme-row {
+  align-items: center;
+}
+
+.theme-swatch {
+  margin-left: auto;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  padding: 3px;
+}
+
+.theme-swatch .sw-sidebar {
+  width: 12px;
+  border-radius: 1px;
+}
+
+.theme-swatch .sw-accent {
+  width: 8px;
+  height: 8px;
+  align-self: flex-end;
+  border-radius: 50%;
+}
+
+.theme-swatch-dark {
+  background: #0f0f0f;
+}
+
+.theme-swatch-dark .sw-sidebar {
+  background: #222222;
+}
+
+.theme-swatch-dark .sw-accent {
+  background: #e94f37;
+}
+
+.theme-swatch-monochrome {
+  background: #0f0f0f;
+}
+
+.theme-swatch-monochrome .sw-sidebar {
+  background: #222222;
+}
+
+.theme-swatch-monochrome .sw-accent {
+  background: #e8e8e8;
+}
+
+.theme-swatch-light {
+  background: #f6f7eb;
+}
+
+.theme-swatch-light .sw-sidebar {
+  background: #ffffff;
+  border: 1px solid rgba(30, 30, 36, 0.16);
+}
+
+.theme-swatch-light .sw-accent {
+  background: #e94f37;
 }
 
 .setting-row:hover {
@@ -601,7 +774,7 @@ button:disabled {
 }
 
 .add-account-btn:hover:not(:disabled) {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Add-account form (in sidebar) */
@@ -612,7 +785,7 @@ button:disabled {
   gap: 10px;
   margin: 6px 0 18px 0;
   padding: 14px;
-  background: rgba(15, 15, 15, 0.55);
+  background: var(--form-bg);
   border: 1px solid var(--line);
   border-radius: 4px;
 }
@@ -705,7 +878,7 @@ button:disabled {
 
 .form-actions button {
   padding: 8px 12px;
-  background: #0f0f0f;
+  background: var(--act-bg);
   color: var(--text);
   font-size: 0.8667rem;
   font-weight: 600;
@@ -775,7 +948,7 @@ button:disabled {
   max-width: 420px;
   background: var(--panel);
   border: 1px solid var(--line);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-menu);
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -793,7 +966,7 @@ button:disabled {
 }
 
 .account-menu button:hover {
-  background: rgba(246, 247, 235, 0.06);
+  background: var(--hover-soft);
   color: var(--text);
 }
 
@@ -886,8 +1059,8 @@ button:disabled {
 }
 
 .search-clear:hover {
-  color: var(--accent);
-  background: rgba(246, 247, 235, 0.08);
+  color: var(--accent-text);
+  background: var(--hover-med);
 }
 
 .content {
@@ -963,7 +1136,7 @@ button:disabled {
 }
 
 .tabs .refresh-btn:hover:not(:disabled) {
-  background: rgba(246, 247, 235, 0.1);
+  background: var(--hover-strong);
 }
 
 .tabs .refresh-btn:hover:not(:disabled) .inline-icon {
@@ -1113,7 +1286,7 @@ button:disabled {
 
 .btn {
   padding: 8px 14px;
-  background: #0f0f0f;
+  background: var(--act-bg);
   border: 1px solid var(--line);
   border-radius: 2px;
   color: var(--text);
@@ -1127,7 +1300,7 @@ button:disabled {
 
 .btn.active {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .btn.small {
@@ -1137,12 +1310,12 @@ button:disabled {
 
 .btn.accent-btn {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .btn.accent-btn:hover:not(:disabled) {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--on-accent);
 }
 
 .message-row {
@@ -1177,7 +1350,7 @@ button:disabled {
 
 .row-star:hover {
   color: var(--accent);
-  background: rgba(246, 247, 235, 0.08);
+  background: var(--hover-med);
 }
 
 .row-star.flagged {
@@ -1192,7 +1365,7 @@ button:disabled {
   margin-left: 8px;
   font-size: 0.8rem;
   font-weight: 700;
-  color: var(--accent);
+  color: var(--accent-text);
   white-space: nowrap;
 }
 
@@ -1201,7 +1374,7 @@ button:disabled {
   padding-left: 14px;
   font-size: 0.8rem;
   font-weight: 700;
-  color: var(--accent);
+  color: var(--accent-text);
   white-space: nowrap;
 }
 
@@ -1263,13 +1436,13 @@ button:disabled {
   padding: 6px 6px 6px 12px;
   border: 1px solid var(--line);
   border-radius: 2px;
-  background: #222222;
+  background: var(--panel);
   font-size: 0.8667rem;
   color: var(--text);
 }
 
 .attachment-error {
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 0.8667rem;
   margin: 0 0 12px;
 }
@@ -1280,7 +1453,7 @@ button:disabled {
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 2px;
-  background: #f6f7eb;
+  background: var(--mail-bg);
 }
 
 .email-text {
@@ -1293,7 +1466,7 @@ button:disabled {
   font-size: 1rem;
   line-height: 1.6;
   color: var(--text);
-  background: #101010;
+  background: var(--email-text-bg);
   border: 1px solid var(--line);
   border-radius: 2px;
   padding: 18px;
@@ -1304,7 +1477,7 @@ button:disabled {
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: rgba(0, 0, 0, 0.65);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1319,10 +1492,10 @@ button:disabled {
   flex-direction: column;
   gap: 12px;
   padding: 22px;
-  background: #222222;
+  background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 4px;
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-modal);
 }
 
 .compose-form textarea {
@@ -1369,11 +1542,11 @@ button:disabled {
   gap: 12px;
   max-width: 100%;
   padding: 11px 14px;
-  background: #222222;
+  background: var(--panel);
   border: 1px solid var(--line);
   border-top: 3px solid var(--accent);
   border-radius: 0 0 4px 4px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-toast);
   color: var(--text);
   font-size: 0.9333rem;
   animation: toast-in 0.35s cubic-bezier(0.22, 1, 0.36, 1);
@@ -1384,7 +1557,7 @@ button:disabled {
 }
 
 .toast-error {
-  border-top-color: #ff6b5e;
+  border-top-color: var(--danger);
 }
 
 .toast-close {

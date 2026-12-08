@@ -302,6 +302,8 @@ The **last finishing touch** before release (decided 2026-12-06): a theme system
 
 **Done when:** all three themes are switchable from the UI, the choice persists across restarts, Dark remains the first-launch default, and every reachable state is legible in each theme.
 
+*(Status 2026-12-09 — implemented. All colors are now `data-theme`-switched CSS tokens on `<html>` (including scrollbars, shadows, overlays and hover tints); the switcher lives in Settings → Appearance with native radio rows and palette swatches; the choice persists in localStorage and is applied before first paint (no flash). Verified on the release build: all three themes render (inbox + Settings captured), Light survives a full restart, and Dark is restored as default. Contrast measured for text/background pairs: body text ≥15:1 and muted ≥4.8:1 in every theme; `--faint` secondary text stays at the pre-existing ~4.1–4.4:1 level (below the 4.5 body-text target, same as the approved Dark baseline), and accent-as-small-text in Light uses a darker `--accent-text` (#c13c27, 4.9:1) while identity accents keep #e94f37. Hover/focus/disabled/error/empty/loading states are token-driven and were spot-checked, not each individually captured.)*
+
 ---
 
 ## 8. Security

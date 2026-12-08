@@ -12,6 +12,7 @@ import {
 } from "@tauri-apps/plugin-autostart";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { marked } from "marked";
+import { THEMES, applyTheme, loadTheme, type ThemeId } from "./theme";
 import "./App.css";
 
 // --- Types mirroring src-tauri/src/lib.rs -----------------------------------
@@ -557,6 +558,12 @@ function App() {
   const [closeToTray, setCloseToTray] = useState(true);
   const [showSettings, setShowSettings] = useState(false);
   const [appVersion, setAppVersion] = useState("");
+  // Phase 8: theme choice (Dark is the first-launch default), persisted
+  // and restored on launch; only color tokens change.
+  const [theme, setTheme] = useState<ThemeId>(loadTheme);
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
   const [fetchErrors, setFetchErrors] = useState<AccountFetchError[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -1966,6 +1973,34 @@ function App() {
                     </small>
                   </span>
                 </label>
+              </section>
+
+              <section className="settings-section">
+                <h3>Appearance</h3>
+                <div role="radiogroup" aria-label="Theme">
+                  {THEMES.map((t) => (
+                    <label className="setting-row theme-row" key={t.id}>
+                      <input
+                        type="radio"
+                        name="theme"
+                        value={t.id}
+                        checked={theme === t.id}
+                        onChange={() => setTheme(t.id)}
+                      />
+                      <span>
+                        {t.label}
+                        <small>{t.description}</small>
+                      </span>
+                      <span
+                        className={`theme-swatch theme-swatch-${t.id}`}
+                        aria-hidden="true"
+                      >
+                        <span className="sw-sidebar" />
+                        <span className="sw-accent" />
+                      </span>
+                    </label>
+                  ))}
+                </div>
               </section>
 
               <section className="settings-section">
