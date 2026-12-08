@@ -118,9 +118,26 @@ fn load_gmail_config() -> Result<GmailConfig, String> {
         }
     }
 
-    Err("No OAuth config found. Create dev-config.toml at the repo root \
-         (see dev-config.example.toml), or set GMAIL_ADDRESS / GOOGLE_CLIENT_ID / \
-         GOOGLE_CLIENT_SECRET env vars."
+    // Installed-build fallback: credentials embedded at compile time by
+    // build.rs (from the developer's git-ignored dev-config.toml).
+    if let (Some(id), Some(secret)) = (
+        option_env!("ONEMAIL_GOOGLE_CLIENT_ID"),
+        option_env!("ONEMAIL_GOOGLE_CLIENT_SECRET"),
+    ) {
+        if !id.trim().is_empty() && !secret.trim().is_empty() {
+            return Ok(GmailConfig {
+                email: std::env::var("GMAIL_ADDRESS").unwrap_or_default(),
+                client_id: id.to_string(),
+                client_secret: secret.to_string(),
+                config_dir: cwd,
+            });
+        }
+    }
+
+    Err("OAuth credentials are not configured for this build (no dev-config.toml \
+         found and none embedded at compile time). For development, create \
+         dev-config.toml at the repo root (see dev-config.example.toml) or set \
+         GMAIL_ADDRESS / GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET env vars."
         .to_string())
 }
 
@@ -180,8 +197,24 @@ fn load_outlook_config() -> Result<OutlookConfig, String> {
         }
     }
 
-    Err("No Outlook OAuth config found. Create dev-config.toml at the repo root \
-         (see dev-config.example.toml), or set OUTLOOK_CLIENT_ID / OUTLOOK_CLIENT_SECRET env vars."
+    if let (Some(id), Some(secret)) = (
+        option_env!("ONEMAIL_OUTLOOK_CLIENT_ID"),
+        option_env!("ONEMAIL_OUTLOOK_CLIENT_SECRET"),
+    ) {
+        if !id.trim().is_empty() && !secret.trim().is_empty() {
+            return Ok(OutlookConfig {
+                client_id: id.to_string(),
+                client_secret: secret.to_string(),
+                config_dir: cwd,
+            });
+        }
+    }
+
+    Err("Outlook OAuth credentials are not configured for this build (no \
+         dev-config.toml found and none embedded at compile time). For \
+         development, create dev-config.toml at the repo root (see \
+         dev-config.example.toml) or set OUTLOOK_CLIENT_ID / \
+         OUTLOOK_CLIENT_SECRET env vars."
         .to_string())
 }
 
