@@ -147,7 +147,10 @@ const SETUP_STEPS: Record<string, string> = {
     "Outlook: first enable IMAP in Outlook.com settings (gear icon → Mail → Forwarding and IMAP → “Let devices and apps use IMAP” ON → Save). Then click “Sign in with Microsoft” below — there is no password to type; basic auth is disabled by Microsoft.",
 };
 
-const PROVIDER_ORDER = ["gmail", "zoho", "outlook", "icloud", "yahoo"];
+const PROVIDER_ORDER = ["gmail", "zoho", "icloud", "yahoo", "outlook"];
+// Providers not ready yet: shown disabled with a "Soon" mark (sidebar +
+// Add Account dropdown) until their live setup is verified.
+const COMING_SOON_PROVIDERS = new Set(["outlook", "yahoo"]);
 const PROVIDER_LABELS: Record<string, string> = {
   gmail: "Gmail",
   zoho: "Zoho Mail",
@@ -1541,17 +1544,21 @@ function App() {
           {displayProviders.map(({ id, label }) => {
             const providerAccounts = accounts.filter((a) => a.provider === id);
             const isCollapsed = !!collapsed[id];
+            const comingSoon = COMING_SOON_PROVIDERS.has(id);
             return (
               <section className="provider-group" key={id}>
                 <button
                   type="button"
                   className="provider-header"
+                  disabled={comingSoon}
                   aria-expanded={!isCollapsed}
                   aria-label={`${isCollapsed ? "Expand" : "Collapse"} ${label}`}
                   title={
-                    isIconOnly
-                      ? `${label} — click to expand sidebar`
-                      : label
+                    comingSoon
+                      ? `${label} — coming soon`
+                      : isIconOnly
+                        ? `${label} — click to expand sidebar`
+                        : label
                   }
                   onClick={() => {
                     if (isIconOnly) {
@@ -1564,9 +1571,13 @@ function App() {
                 >
                   <ProviderIcon id={id} />
                   <span className="provider-label">{label}</span>
-                  <span className="chevron-btn" aria-hidden="true">
-                    <ChevronDown />
-                  </span>
+                  {comingSoon ? (
+                    <span className="provider-soon">Soon</span>
+                  ) : (
+                    <span className="chevron-btn" aria-hidden="true">
+                      <ChevronDown />
+                    </span>
+                  )}
                 </button>
                 {!isCollapsed &&
                   providerAccounts.map((a) => {
@@ -1632,8 +1643,13 @@ function App() {
                   }}
                 >
                   {presets.map((p) => (
-                    <option key={p.id} value={p.id}>
+                    <option
+                      key={p.id}
+                      value={p.id}
+                      disabled={COMING_SOON_PROVIDERS.has(p.id)}
+                    >
                       {p.label}
+                      {COMING_SOON_PROVIDERS.has(p.id) ? " — coming soon" : ""}
                     </option>
                   ))}
                 </select>
