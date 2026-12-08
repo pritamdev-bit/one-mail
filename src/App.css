@@ -190,6 +190,7 @@ button:disabled {
 .sidebar.icon-only .account-row,
 .sidebar.icon-only .compose-label,
 .sidebar.icon-only .add-label,
+.sidebar.icon-only .settings-label,
 .sidebar.icon-only .add-form {
   display: none;
 }
@@ -210,7 +211,8 @@ button:disabled {
   margin-bottom: 10px;
 }
 
-.sidebar.icon-only .add-account-btn {
+.sidebar.icon-only .add-account-btn,
+.sidebar.icon-only .settings-btn {
   justify-content: center;
 }
 
@@ -458,22 +460,121 @@ button:disabled {
   color: var(--accent);
 }
 
+/* Settings entry (gear) pinned above Add account */
+.settings-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 2px 14px;
+  font-size: 1.0667rem;
+  color: var(--text);
+  text-align: left;
+}
+
+.settings-btn .inline-icon {
+  color: var(--accent);
+}
+
+.settings-btn:hover {
+  color: var(--accent);
+}
+
+/* Settings page */
+.settings-page {
+  padding-top: 10px;
+  max-width: 640px;
+}
+
+.settings-title {
+  font-size: 1.5rem;
+  font-weight: 700;
+  margin: 0 0 20px;
+}
+
+.settings-section {
+  margin-bottom: 30px;
+}
+
+.settings-section h3 {
+  font-size: 0.9333rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 12px;
+}
+
+.settings-section .setting-row {
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  margin-bottom: 8px;
+  background: rgba(246, 247, 235, 0.03);
+  align-items: flex-start;
+}
+
+.setting-row > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.setting-row small {
+  color: var(--faint);
+  font-size: 0.8333rem;
+  line-height: 1.45;
+}
+
+.setting-row.static {
+  justify-content: space-between;
+  cursor: default;
+}
+
+.setting-row.static:hover {
+  color: var(--muted);
+}
+
+.setting-value {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 0.9333rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.setting-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.setting-row:hover {
+  color: var(--text);
+}
+
 .add-account-btn {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 16px 2px 18px;
+  padding: 14px 2px 8px;
   border-top: 1px solid var(--line);
   font-size: 1.0667rem;
   color: var(--text);
   text-align: left;
 }
 
-.add-account-btn .plus {
+.add-account-btn .inline-icon {
   color: var(--accent);
-  font-size: 1.4667rem;
-  font-weight: 700;
-  line-height: 1;
 }
 
 .add-account-btn:hover:not(:disabled) {

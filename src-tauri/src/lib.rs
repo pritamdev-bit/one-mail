@@ -232,6 +232,33 @@ fn load_outlook_stored_token(cfg: &OutlookConfig) -> Option<StoredToken> {
     serde_json::from_str(&text).ok()
 }
 
+/// Asks Google's userinfo endpoint who a refresh token belongs to — the
+/// authoritative email for Add Account validation (None on any failure).
+async fn google_token_email(cfg: &GmailConfig, refresh_token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct UserInfo {
+        email: Option<String>,
+    }
+    let token = post_token(&[
+        ("client_id", &cfg.client_id),
+        ("client_secret", &cfg.client_secret),
+        ("refresh_token", refresh_token),
+        ("grant_type", "refresh_token"),
+    ])
+    .await
+    .ok()?;
+    let resp = reqwest::Client::new()
+        .get("https://openidconnect.googleapis.com/v1/userinfo")
+        .bearer_auth(&token.access_token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<UserInfo>().await.ok().and_then(|u| u.email)
+}
+
 fn save_outlook_stored_token(cfg: &OutlookConfig, token: &StoredToken) -> Result<(), String> {
     let text = serde_json::to_string_pretty(token).map_err(|e| e.to_string())?;
     std::fs::write(outlook_token_path(cfg), text)
@@ -328,6 +355,14 @@ struct AppState {
     /// Fired by `cancel_google_sign_in` to abandon a waiting browser sign-in
     /// (the redirect listener task selects on this vs. `accept()`).
     cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Close-button behavior: hide to tray (background) vs quit. Persisted
+    /// in the DB meta table; loaded at setup.
+    close_to_tray: Mutex<bool>,
+}
+
+/// Tray icon handle (for tooltip updates from the backend badge path).
+struct TrayState {
+    icon: Mutex<Option<tauri::tray::TrayIcon>>,
 }
 
 fn url_encode(s: &str) -> String {
@@ -465,8 +500,11 @@ async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<Strin
     let cfg = load_gmail_config()?;
     let (redirect_uri, rx, cancel_tx) = start_oauth_listener("Google", "127.0.0.1").await?;
 
+    // prompt=consent+select_account: force the account picker so the user
+    // explicitly chooses which Google account this sign-in is for (without
+    // it, Google silently uses the browser's active account).
     let auth_url = format!(
-        "{AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&include_granted_scopes=true",
+        "{AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent%20select_account&include_granted_scopes=true",
         url_encode(&cfg.client_id),
         url_encode(&redirect_uri),
         url_encode(GMAIL_SCOPE),
@@ -484,8 +522,10 @@ async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<Strin
 /// (dev-oauth.json, Phase 1 spike), and returns the signed-in email.
 #[tauri::command]
 async fn complete_google_sign_in(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    use tauri::Manager as _;
     let cfg = load_gmail_config()?;
     let pending = state
         .pending
@@ -517,12 +557,16 @@ async fn complete_google_sign_in(
             .to_string()
     })?;
 
-    // Identify the account actually signed in (may differ from dev-config email).
+    // Identify the account actually signed in (may differ from dev-config
+    // email). NEVER fall back to cfg.email here: that can pair one
+    // account's email with another account's refresh token, which only
+    // surfaces later as IMAP AUTHENTICATIONFAILED. Unknown stays unknown;
+    // Add Account re-verifies authoritatively before creating the row.
     #[derive(Deserialize)]
     struct UserInfo {
         email: Option<String>,
     }
-    let fetched_email = match reqwest::Client::new()
+    let fetched_email: Option<String> = match reqwest::Client::new()
         .get("https://openidconnect.googleapis.com/v1/userinfo")
         .bearer_auth(&token.access_token)
         .send()
@@ -532,21 +576,26 @@ async fn complete_google_sign_in(
             .json::<UserInfo>()
             .await
             .ok()
-            .and_then(|u| u.email)
-            .unwrap_or_else(|| cfg.email.clone()),
-        _ => cfg.email.clone(),
+            .and_then(|u| u.email),
+        _ => None,
     };
 
     save_stored_token(
         &cfg,
         &StoredToken {
             refresh_token,
-            email: Some(fetched_email.clone()),
+            email: fetched_email.clone(),
             access_token: Some(token.access_token),
             expires_at: now_epoch() + token.expires_in.unwrap_or(3600).saturating_sub(60),
         },
     )?;
-    Ok(fetched_email)
+    // Browser sign-in finished elsewhere — bring the app to the front.
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    Ok(fetched_email.unwrap_or_default())
 }
 
 /// Begins the Microsoft flow (Phase 6): same loopback listener, redirect
@@ -558,7 +607,7 @@ async fn begin_outlook_sign_in(state: tauri::State<'_, AppState>) -> Result<Stri
     let (redirect_uri, rx, cancel_tx) = start_oauth_listener("Microsoft", "localhost").await?;
 
     let auth_url = format!(
-        "{OUTLOOK_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&prompt=consent",
+        "{OUTLOOK_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&prompt=consent%20select_account",
         url_encode(&cfg.client_id),
         url_encode(&redirect_uri),
         url_encode(OUTLOOK_SCOPE),
@@ -577,8 +626,10 @@ async fn begin_outlook_sign_in(state: tauri::State<'_, AppState>) -> Result<Stri
 /// keychain), and returns the signed-in email from the ID token.
 #[tauri::command]
 async fn complete_outlook_sign_in(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    use tauri::Manager as _;
     let cfg = load_outlook_config()?;
     let pending = state
         .pending
@@ -628,6 +679,11 @@ async fn complete_outlook_sign_in(
             expires_at: now_epoch() + token.expires_in.unwrap_or(3600).saturating_sub(60),
         },
     )?;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
     Ok(email)
 }
 
@@ -1265,7 +1321,7 @@ fn list_accounts(db: tauri::State<'_, DbState>) -> Result<Vec<Account>, String> 
 }
 
 #[tauri::command]
-fn add_account(
+async fn add_account(
     db: tauri::State<'_, DbState>,
     provider: String,
     email: String,
@@ -1283,18 +1339,35 @@ fn add_account(
     // Usernames are derived below from the canonical email (OAuth sign-in
     // may resolve to a different address than the form input).
     let (secret, canonical_email) = if preset.auth_type == "oauth2" {
-        let stored = if preset.id == "outlook" {
+        if preset.id == "outlook" {
             let cfg = load_outlook_config()?;
-            load_outlook_stored_token(&cfg).ok_or_else(|| {
+            let stored = load_outlook_stored_token(&cfg).ok_or_else(|| {
                 "Not signed in to Microsoft yet — use “Sign in with Microsoft” first.".to_string()
-            })?
+            })?;
+            let canonical = stored.email.clone().unwrap_or_else(|| email.clone());
+            (stored.refresh_token, canonical)
         } else {
             let cfg = load_gmail_config()?;
-            load_stored_token(&cfg)
-                .ok_or_else(|| "Not signed in to Google yet — use “Sign in with Google” first.".to_string())?
-        };
-        let canonical = stored.email.clone().unwrap_or_else(|| email.clone());
-        (stored.refresh_token, canonical)
+            let stored = load_stored_token(&cfg)
+                .ok_or_else(|| "Not signed in to Google yet — use “Sign in with Google” first.".to_string())?;
+            // Verify the token's actual owner before creating the row: a
+            // mismatched pair (form email != token account) only surfaces
+            // later as IMAP AUTHENTICATIONFAILED with no way to tell why.
+            let verified = google_token_email(&cfg, &stored.refresh_token).await;
+            if let Some(v) = &verified {
+                if !v.eq_ignore_ascii_case(&email) {
+                    return Err(format!(
+                        "You signed in as {v}, but the email in the form is {email}. \
+                         Sign in again and pick {email} in Google's account picker \
+                         (or change the form email to {v})."
+                    ));
+                }
+            }
+            let canonical = verified
+                .or_else(|| stored.email.clone())
+                .unwrap_or_else(|| email.clone());
+            (stored.refresh_token, canonical)
+        }
     } else {
         let pw = password.unwrap_or_default();
         if pw.is_empty() {
@@ -1871,6 +1944,35 @@ fn get_all_cached_uids(
     Ok(out)
 }
 
+/// Cached *window* UIDs per mailbox (flagged_only = 0 rows) — on
+/// reconciling syncs these headers are refetched so externally-changed
+/// flags/read state on visible mail refreshes too.
+fn get_window_uids(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+) -> Result<std::collections::HashMap<String, std::collections::HashSet<u32>>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT mb.name, m.uid FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+             WHERE m.account_id = ?1 AND m.flagged_only = 0",
+        )
+        .map_err(|e| format!("query window uids: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params![account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| format!("query window uids: {e}"))?;
+    let mut out: std::collections::HashMap<String, std::collections::HashSet<u32>> =
+        std::collections::HashMap::new();
+    for r in rows {
+        let (name, uid) = r.map_err(|e| e.to_string())?;
+        if let Ok(uid) = u32::try_from(uid) {
+            out.entry(name).or_default().insert(uid);
+        }
+    }
+    Ok(out)
+}
+
 /// Writes one account's fetched headers into the cache. Handles the
 /// UIDVALIDITY reset (mailbox rebuilt on the server → drop cached messages
 /// for it and start the UID sequence over) and upserts on (mailbox_id, uid).
@@ -1884,8 +1986,22 @@ fn apply_sync_to_cache(
     exists: u32,
     headers: &[FetchedHeader],
     flagged_uids: Option<&std::collections::HashSet<u32>>,
+    server_uids: Option<&std::collections::HashSet<u32>>,
 ) -> Result<(usize, i64), String> {
     let new_validity: Option<i64> = uid_validity.map(|v| v as i64);
+
+    // Deleted-account race guard: a sync captured before the user deleted
+    // this account must not resurrect its mailbox/messages afterwards.
+    let account_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM accounts WHERE id = ?1",
+            rusqlite::params![account.id],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("check account exists: {e}"))?;
+    if account_exists == 0 {
+        return Ok((0, 0));
+    }
 
     let (mailbox_id, mut last_uid) = match get_mailbox_state(conn, account.id, mailbox_name)? {
         None => {
@@ -1974,6 +2090,47 @@ fn apply_sync_to_cache(
             )
             .map_err(|e| format!("clearing stale flag for uid {uid}: {e}"))?;
         }
+        // And the converse (the reported bug): a cached message starred
+        // ELSEWHERE (Gmail web, phone) is already cached, so neither the
+        // delta nor the flagged-extras fetch ever refetches its header —
+        // without this its cached flag stays 0 forever. Set flags for
+        // cached rows the server reports as FLAGGED.
+        for uid in server_flagged {
+            conn.execute(
+                "UPDATE messages SET is_flagged = 1 WHERE mailbox_id = ?1 AND uid = ?2 AND is_flagged = 0",
+                rusqlite::params![mailbox_id, *uid as i64],
+            )
+            .map_err(|e| format!("setting flag for uid {uid}: {e}"))?;
+        }
+    }
+
+    // Deletion reconciliation (full syncs only): messages expunged or moved
+    // out of this mailbox on the server (webmail, phone, another client)
+    // otherwise linger in the cache forever — delta sync only ever adds.
+    // When we have the server's full UID list for the mailbox, drop cached
+    // rows whose UID no longer exists there.
+    if let Some(server_uids) = server_uids {
+        let mut stmt = conn
+            .prepare("SELECT uid FROM messages WHERE mailbox_id = ?1")
+            .map_err(|e| format!("query cached uids for reconciliation: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![mailbox_id], |r| r.get::<_, i64>(0))
+            .map_err(|e| format!("query cached uids for reconciliation: {e}"))?;
+        let mut vanished: Vec<i64> = Vec::new();
+        for r in rows {
+            let uid = r.map_err(|e| e.to_string())?;
+            if u32::try_from(uid).map_or(true, |u| !server_uids.contains(&u)) {
+                vanished.push(uid);
+            }
+        }
+        drop(stmt);
+        for uid in vanished {
+            conn.execute(
+                "DELETE FROM messages WHERE mailbox_id = ?1 AND uid = ?2",
+                rusqlite::params![mailbox_id, uid],
+            )
+            .map_err(|e| format!("deleting vanished cached message uid {uid}: {e}"))?;
+        }
     }
 
     conn.execute(
@@ -2007,12 +2164,13 @@ fn unified_from_row(row: &rusqlite::Row) -> rusqlite::Result<UnifiedMessage> {
     })
 }
 
-/// Gmail's Archive folder is All Mail, which contains INBOX copies too.
-/// An All-Mail row is a duplicate (not archived) when the same Message-ID
-/// exists in the account's INBOX mailbox — hide those from Archive views.
+/// Gmail's Archive folder is All Mail, which contains copies of everything
+/// (INBOX, Sent, Drafts). An All-Mail row is a duplicate (not archived)
+/// when the same message exists in any real folder — hide those from
+/// Archive views (genuinely archived mail has no twin outside All Mail).
 const ARCHIVE_DEDUPE: &str = "NOT EXISTS (SELECT 1 FROM messages m2 \
     JOIN mailboxes mb2 ON mb2.id = m2.mailbox_id \
-    WHERE mb2.account_id = m.account_id AND mb2.folder = 'inbox' \
+    WHERE mb2.account_id = m.account_id AND mb2.folder != 'archive' \
     AND ((m.message_id_header IS NOT NULL \
     AND m2.message_id_header = m.message_id_header) \
     OR (m2.subject IS m.subject AND m2.timestamp IS m.timestamp \
@@ -2086,6 +2244,12 @@ fn get_cached_messages(
     for r in rows {
         out.push(r.map_err(|e| e.to_string())?);
     }
+    eprintln!(
+        "[cache] account_id={:?} folder={:?} rows={}",
+        account_id,
+        folder,
+        out.len()
+    );
     Ok(out)
 }
 
@@ -2206,6 +2370,9 @@ struct FolderSyncData {
     /// Server-side FLAGGED UID set for this folder (None when the search
     /// failed) — used to reconcile stale cached flags.
     flagged_uids: Option<std::collections::HashSet<u32>>,
+    /// Full server UID list for this folder (only on reconciling full
+    /// syncs) — used to drop cached rows deleted/moved server-side.
+    server_uids: Option<std::collections::HashSet<u32>>,
 }
 
 /// Logical folders → server mailbox name candidates per provider (first
@@ -2236,31 +2403,28 @@ fn folder_candidates(provider: &str) -> Vec<(&'static str, Vec<&'static str>)> {
     }
 }
 
-/// Network half of one account's sync: for each logical folder, SELECT it,
-/// UID-search the delta (UIDs > last_uid; on first sync, `ALL` sliced to the
-/// latest `limit`) and UIDFETCH just those headers. Also UID-searches
-/// FLAGGED and fetches any flagged headers not yet cached — starred mail
-/// older than the cached window would otherwise never appear in Starred.
-/// The caller owns the session (login/logout) so IDLE can reuse this on an
-/// existing session.
-async fn sync_folders_with_session(
+/// One folder's network sync on an open session: SELECT it, UID-search the
+/// delta (UIDs > last_uid; on first sync, `ALL` sliced to the latest
+/// `limit`) and UIDFETCH just those headers. Also UID-searches FLAGGED and
+/// fetches any flagged headers not yet cached — starred mail older than
+/// the cached window would otherwise never appear in Starred. Returns None
+/// when no candidate mailbox could be selected. The caller owns the
+/// session (login/logout) so IDLE can reuse this on an existing session.
+#[allow(clippy::too_many_arguments)]
+async fn sync_one_folder_with_session(
     session: &mut async_imap::Session<TlsStream>,
     account: &Account,
+    logical: &'static str,
+    candidates: &[&str],
     last_uids: &std::collections::HashMap<String, (Option<i64>, i64)>,
     cached_uids: &std::collections::HashMap<String, std::collections::HashSet<u32>>,
-    only_folder: Option<&str>,
+    window_uids: &std::collections::HashMap<String, std::collections::HashSet<u32>>,
     limit: u32,
-) -> Result<Vec<FolderSyncData>, String> {
-    let mut out: Vec<FolderSyncData> = Vec::new();
-
-    'folders: for (logical, candidates) in folder_candidates(&account.provider) {
-        if let Some(only) = only_folder {
-            if logical != only {
-                continue;
-            }
-        }
+    reconcile: bool,
+) -> Result<Option<FolderSyncData>, String> {
+    {
         let mut selected: Option<(String, async_imap::types::Mailbox)> = None;
-        for cand in &candidates {
+        for cand in candidates {
             match session.select(*cand).await {
                 Ok(mbox) => {
                     selected = Some((cand.to_string(), mbox));
@@ -2270,7 +2434,7 @@ async fn sync_folders_with_session(
             }
         }
         let Some((mailbox_name, mailbox)) = selected else {
-            continue;
+            return Ok(None);
         };
         let uid_validity = mailbox.uid_validity;
         let exists = mailbox.exists;
@@ -2298,16 +2462,31 @@ async fn sync_folders_with_session(
             })
             .unwrap_or_default();
 
+        // Full-sync deletion reconciliation: the server's complete UID list
+        // for this mailbox, so apply can drop cache rows deleted/moved
+        // server-side. Only on reconciling syncs (manual Refresh/startup);
+        // the IDLE fast path skips this heavier search.
+        let server_uids: Option<std::collections::HashSet<u32>> = if !reconcile {
+            None
+        } else if exists == 0 {
+            Some(std::collections::HashSet::new())
+        } else {
+            match session.uid_search("ALL").await {
+                Ok(found) => Some(found.into_iter().collect()),
+                Err(_) => None,
+            }
+        };
+
         if exists == 0 {
-            out.push(FolderSyncData {
+            return Ok(Some(FolderSyncData {
                 folder: logical.to_string(),
                 mailbox_name: mailbox_name.clone(),
                 uid_validity,
                 exists,
                 headers: Vec::new(),
                 flagged_uids: flagged_set.clone(),
-            });
-            continue;
+                server_uids: server_uids.clone(),
+            }));
         }
 
     // Fast path: SELECT's UIDNEXT already proves there is nothing new.
@@ -2316,16 +2495,22 @@ async fn sync_folders_with_session(
     // max message again, which would refetch duplicates on every sync.)
     if last_uid > 0 {
         if let Some(uid_next) = mailbox.uid_next {
-            if (last_uid as u32) >= uid_next.saturating_sub(1) && flagged_extras.is_empty() {
-                out.push(FolderSyncData {
+            // Reconciling syncs must NOT take this fast path: read/starred
+            // changes on cached mail don't move UIDNEXT, and only the
+            // window refetch below can see them.
+            if (last_uid as u32) >= uid_next.saturating_sub(1)
+                && flagged_extras.is_empty()
+                && !reconcile
+            {
+                return Ok(Some(FolderSyncData {
                     folder: logical.to_string(),
                     mailbox_name: mailbox_name.clone(),
                     uid_validity,
                     exists,
                     headers: Vec::new(),
                     flagged_uids: flagged_set.clone(),
-                });
-                continue 'folders;
+                    server_uids: server_uids.clone(),
+                }));
             }
         }
     }
@@ -2345,16 +2530,18 @@ async fn sync_folders_with_session(
         .filter(|u| last_uid == 0 || i64::from(*u) > last_uid)
         .collect();
     uids.sort_unstable();
-    if uids.is_empty() && flagged_extras.is_empty() {
-        out.push(FolderSyncData {
+    // (Reconciling syncs fall through even with no delta: the window
+    // refetch below is what refreshes read/starred state on cached mail.)
+    if uids.is_empty() && flagged_extras.is_empty() && !reconcile {
+        return Ok(Some(FolderSyncData {
             folder: logical.to_string(),
             mailbox_name: mailbox_name.clone(),
             uid_validity,
             exists,
             headers: Vec::new(),
             flagged_uids: flagged_set.clone(),
-        });
-        continue 'folders;
+            server_uids: server_uids.clone(),
+        }));
     }
 
     let effective_limit = if logical == "inbox" { limit } else { limit.min(20) };
@@ -2367,6 +2554,13 @@ async fn sync_folders_with_session(
     // Merge in the not-yet-cached flagged UIDs (may be far older than the
     // recent window), then fetch by explicit comma list — a range fetch
     // would pull every message between the oldest extra and the newest.
+    // On reconciling syncs also refetch the cached window's headers so
+    // externally-changed read/starred state on visible mail refreshes.
+    if reconcile {
+        if let Some(window) = window_uids.get(&mailbox_name) {
+            selected.extend(window.iter().copied());
+        }
+    }
     let delta_set: std::collections::HashSet<u32> = selected.iter().copied().collect();
     let extras_set: std::collections::HashSet<u32> =
         flagged_extras.iter().copied().collect();
@@ -2428,16 +2622,54 @@ async fn sync_folders_with_session(
         });
     }
 
-        out.push(FolderSyncData {
+        return Ok(Some(FolderSyncData {
             folder: logical.to_string(),
             mailbox_name,
             uid_validity,
             exists,
             headers,
             flagged_uids: flagged_set,
-        });
+            server_uids,
+        }));
     }
+}
 
+/// Network half of one account's sync across folders (see
+/// `sync_one_folder_with_session`); collects every folder's data first.
+#[allow(clippy::too_many_arguments)]
+async fn sync_folders_with_session(
+    session: &mut async_imap::Session<TlsStream>,
+    account: &Account,
+    last_uids: &std::collections::HashMap<String, (Option<i64>, i64)>,
+    cached_uids: &std::collections::HashMap<String, std::collections::HashSet<u32>>,
+    window_uids: &std::collections::HashMap<String, std::collections::HashSet<u32>>,
+    only_folder: Option<&str>,
+    limit: u32,
+    reconcile: bool,
+) -> Result<Vec<FolderSyncData>, String> {
+    let mut out: Vec<FolderSyncData> = Vec::new();
+    for (logical, candidates) in folder_candidates(&account.provider) {
+        if let Some(only) = only_folder {
+            if logical != only {
+                continue;
+            }
+        }
+        if let Some(data) = sync_one_folder_with_session(
+            session,
+            account,
+            logical,
+            &candidates,
+            last_uids,
+            cached_uids,
+            window_uids,
+            limit,
+            reconcile,
+        )
+        .await?
+        {
+            out.push(data);
+        }
+    }
     Ok(out)
 }
 
@@ -2448,8 +2680,12 @@ async fn sync_all_accounts(
     app: tauri::AppHandle,
     db: tauri::State<'_, DbState>,
     limit: Option<u32>,
+    reconcile: Option<bool>,
 ) -> Result<SyncAllResult, String> {
     let limit = limit.unwrap_or(50).clamp(1, 200);
+    // Reconciling (full UID-list comparison) runs on manual Refresh and
+    // startup sync — not on background silent polls, to keep those light.
+    let reconcile = reconcile.unwrap_or(false);
     let accounts = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
         ensure_seed_gmail_account(&conn)?;
@@ -2472,14 +2708,15 @@ async fn sync_all_accounts(
             }
         };
 
-        let (last_uids, cached_uids) = {
+        let (last_uids, cached_uids, window_uids) = {
             let conn = db.conn.lock().map_err(|e| e.to_string())?;
             match (
                 get_all_mailbox_states(&conn, account.id),
                 get_all_cached_uids(&conn, account.id),
+                get_window_uids(&conn, account.id),
             ) {
-                (Ok(states), Ok(uids)) => (states, uids),
-                (Err(e), _) | (_, Err(e)) => {
+                (Ok(states), Ok(uids), Ok(window)) => (states, uids, window),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                     errors.push(AccountFetchError {
                         account_id: account.id,
                         email: account.email.clone(),
@@ -2499,8 +2736,10 @@ async fn sync_all_accounts(
                 account,
                 &last_uids,
                 &cached_uids,
+                &window_uids,
                 None,
                 limit,
+                reconcile,
             )
             .await;
             let _ = session.logout().await;
@@ -2510,8 +2749,7 @@ async fn sync_all_accounts(
             tokio::time::timeout(Duration::from_secs(45), sync_future).await;
         match timeout_result {
             Ok(Ok(folder_datas)) => {
-                let fetched_total: usize =
-                    folder_datas.iter().map(|f| f.headers.len()).sum();
+                let fetched_total: usize = count_new_headers(&folder_datas, &cached_uids);
                 let conn = db.conn.lock().map_err(|e| e.to_string())?;
                 let mut inbox_last = last_uids
                     .get("INBOX")
@@ -2528,6 +2766,7 @@ async fn sync_all_accounts(
                         data.exists,
                         &data.headers,
                         data.flagged_uids.as_ref(),
+                        data.server_uids.as_ref(),
                     ) {
                         Ok((_, new_last)) => {
                             if data.folder == "inbox" {
@@ -2573,6 +2812,149 @@ async fn sync_all_accounts(
 
 // --- Phase 4: read (body on demand), attachments, mark read, SMTP send ------
 
+/// Progressive manual refresh: syncs account-by-account (the preferred
+/// account first) and folder-by-folder, applying each folder to the cache
+/// and emitting `sync-progress` as it goes — so the view the user is
+/// looking at updates within seconds while the rest follows behind,
+/// instead of one long all-or-nothing wait.
+#[tauri::command]
+async fn refresh_all_progressively(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, DbState>,
+    preferred_account_id: Option<i64>,
+    reconcile: Option<bool>,
+) -> Result<SyncAllResult, String> {
+    use tauri::Emitter as _;
+    let reconcile = reconcile.unwrap_or(true);
+    let mut accounts = {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        ensure_seed_gmail_account(&conn)?;
+        list_accounts_from(&conn)?
+    };
+    if let Some(pid) = preferred_account_id {
+        accounts.sort_by_key(|a| if a.id == pid { 0 } else { 1 });
+    }
+
+    let mut synced = Vec::new();
+    let mut errors = Vec::new();
+
+    for account in &accounts {
+        let secret = match get_secret(account.id) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(AccountFetchError {
+                    account_id: account.id,
+                    email: account.email.clone(),
+                    message: e,
+                });
+                continue;
+            }
+        };
+        let (last_uids, cached_uids, window_uids) = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            match (
+                get_all_mailbox_states(&conn, account.id),
+                get_all_cached_uids(&conn, account.id),
+                get_window_uids(&conn, account.id),
+            ) {
+                (Ok(s), Ok(u), Ok(w)) => (s, u, w),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    errors.push(AccountFetchError {
+                        account_id: account.id,
+                        email: account.email.clone(),
+                        message: e,
+                    });
+                    continue;
+                }
+            }
+        };
+
+        let db_ref = &db;
+        let app_ref = &app;
+        let work = async {
+            let mut session = account_imap_session(account, &secret).await?;
+            let mut fetched_total = 0usize;
+            let mut inbox_last = last_uids.get("INBOX").map(|(_, l)| *l).unwrap_or(0);
+            for (logical, candidates) in folder_candidates(&account.provider) {
+                let data = sync_one_folder_with_session(
+                    &mut session,
+                    account,
+                    logical,
+                    &candidates,
+                    &last_uids,
+                    &cached_uids,
+                    &window_uids,
+                    50,
+                    reconcile,
+                )
+                .await?;
+                if let Some(data) = data {
+                    let fetched = count_new_headers(
+                        std::slice::from_ref(&data),
+                        &cached_uids,
+                    );
+                    let new_last = {
+                        let conn = db_ref.conn.lock().map_err(|e| e.to_string())?;
+                        apply_sync_to_cache(
+                            &conn,
+                            account,
+                            &data.mailbox_name,
+                            &data.folder,
+                            data.uid_validity,
+                            data.exists,
+                            &data.headers,
+                            data.flagged_uids.as_ref(),
+                            data.server_uids.as_ref(),
+                        )?
+                        .1
+                    };
+                    if data.folder == "inbox" {
+                        inbox_last = new_last;
+                    }
+                    fetched_total += fetched;
+                    eprintln!(
+                        "[refresh] account {} folder {} fetched {fetched}",
+                        account.id, data.folder
+                    );
+                    let _ = app_ref.emit(
+                        "sync-progress",
+                        serde_json::json!({
+                            "accountId": account.id,
+                            "email": account.email,
+                            "folder": data.folder,
+                            "fetched": fetched,
+                        }),
+                    );
+                }
+            }
+            let _ = session.logout().await;
+            Ok::<(usize, i64), String>((fetched_total, inbox_last))
+        };
+
+        match tokio::time::timeout(Duration::from_secs(45), work).await {
+            Ok(Ok((fetched, last))) => synced.push(AccountSyncStatus {
+                account_id: account.id,
+                email: account.email.clone(),
+                fetched,
+                last_uid: last,
+            }),
+            Ok(Err(e)) => errors.push(AccountFetchError {
+                account_id: account.id,
+                email: account.email.clone(),
+                message: e,
+            }),
+            Err(_) => errors.push(AccountFetchError {
+                account_id: account.id,
+                email: account.email.clone(),
+                message: "Sync timed out after 45 seconds (connection stalled).".to_string(),
+            }),
+        }
+    }
+
+    refresh_badge_from_cache(&app);
+    Ok(SyncAllResult { synced, errors })
+}
+
 /// Fast path for IDLE pushes: sync only one account's INBOX delta (instead
 /// of every account × every folder), so new mail lands in seconds. Returns
 /// the number of headers fetched.
@@ -2600,6 +2982,8 @@ async fn sync_account_inbox(
             get_all_cached_uids(&conn, account.id)?,
         )
     };
+    let window_uids: std::collections::HashMap<String, std::collections::HashSet<u32>> =
+        std::collections::HashMap::new();
     let limit = limit.unwrap_or(50);
     let sync_future = async {
         let mut session = account_imap_session(&account, &secret).await?;
@@ -2608,8 +2992,10 @@ async fn sync_account_inbox(
             &account,
             &last_uids,
             &cached_uids,
+            &window_uids,
             Some("inbox"),
             limit,
+            false,
         )
         .await;
         let _ = session.logout().await;
@@ -2621,7 +3007,7 @@ async fn sync_account_inbox(
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err("Inbox sync timed out after 45 seconds.".to_string()),
         };
-    let fetched_total: usize = folder_datas.iter().map(|f| f.headers.len()).sum();
+    let fetched_total: usize = count_new_headers(&folder_datas, &cached_uids);
     {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
         for data in &folder_datas {
@@ -2634,6 +3020,7 @@ async fn sync_account_inbox(
                 data.exists,
                 &data.headers,
                 data.flagged_uids.as_ref(),
+                data.server_uids.as_ref(),
             )?;
         }
     } // drop the DB lock before refreshing the badge (it re-locks)
@@ -2916,14 +3303,16 @@ fn build_detail(
 }
 
 /// Opens a message: returns the cached body when available (and no
-/// attachments to list), otherwise fetches BODY.PEEK[] from the server,
-/// caches text/html/snippet, marks the message read, and lists attachments.
-#[tauri::command]
-async fn fetch_message_detail(
-    db: tauri::State<'_, DbState>,
+/// attachments to list), otherwise fetches BODY.PEEK[] from the server and
+/// caches text/html/snippet. With `mark_read` the message is also marked
+/// read on the server (normal open); hover-prefetch passes false so merely
+/// hovering a row never changes read state.
+async fn fetch_detail_inner(
+    db: &DbState,
     message_id: i64,
+    mark_read: bool,
 ) -> Result<MessageDetail, String> {
-    let (account, msg) = load_message_and_account(&db, message_id)?;
+    let (account, msg) = load_message_and_account(db, message_id)?;
 
     if (msg.body_text.is_some() || msg.body_html.is_some()) && !msg.has_attachments {
         return Ok(build_detail(
@@ -2938,7 +3327,8 @@ async fn fetch_message_detail(
     }
 
     let secret = get_secret(account.id)?;
-    let (raw, marked) = fetch_raw_message(&account, &secret, &msg.mailbox_name, msg.uid, true).await?;
+    let (raw, marked) =
+        fetch_raw_message(&account, &secret, &msg.mailbox_name, msg.uid, mark_read).await?;
     let parsed = parse_full_message(&raw)?;
     let has_attachments = !parsed.attachments.is_empty();
 
@@ -2978,6 +3368,24 @@ async fn fetch_message_detail(
         msg.is_read || marked,
         attachments,
     ))
+}
+
+#[tauri::command]
+async fn fetch_message_detail(
+    db: tauri::State<'_, DbState>,
+    message_id: i64,
+) -> Result<MessageDetail, String> {
+    fetch_detail_inner(&db, message_id, true).await
+}
+
+/// Hover-prefetch: fetch + cache the body WITHOUT marking read, so the
+/// subsequent click opens instantly from cache.
+#[tauri::command]
+async fn prefetch_message_detail(
+    db: tauri::State<'_, DbState>,
+    message_id: i64,
+) -> Result<MessageDetail, String> {
+    fetch_detail_inner(&db, message_id, false).await
 }
 
 /// Sets the \Seen flag on the server and in the local cache.
@@ -3067,6 +3475,28 @@ async fn set_message_flagged(
 // without the IDLE capability fall back to a 60-second NOOP poll that emits
 // the same event.
 
+/// Counts headers that are genuinely new (UID not in the pre-sync cache) —
+/// reconciling syncs also refetch the window, and those must not inflate
+/// "N new messages" status/notifications.
+fn count_new_headers(
+    datas: &[FolderSyncData],
+    cached_uids: &std::collections::HashMap<String, std::collections::HashSet<u32>>,
+) -> usize {
+    datas
+        .iter()
+        .map(|d| {
+            d.headers
+                .iter()
+                .filter(|h| {
+                    !cached_uids
+                        .get(&d.mailbox_name)
+                        .map_or(false, |s| s.contains(&h.uid))
+                })
+                .count()
+        })
+        .sum()
+}
+
 /// INBOX delta sync on an already-authenticated session (the IDLE watcher
 /// reuses its session instead of doing a fresh login + token refresh,
 /// which is where most of the push-to-visible latency otherwise goes).
@@ -3074,14 +3504,20 @@ async fn sync_inbox_with_session(
     app: &tauri::AppHandle,
     account: &Account,
     session: &mut async_imap::Session<TlsStream>,
+    reconcile: bool,
 ) -> Result<usize, String> {
     use tauri::Manager as _;
     let db = app.state::<DbState>();
-    let (last_uids, cached_uids) = {
+    let (last_uids, cached_uids, window_uids) = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
         (
             get_all_mailbox_states(&conn, account.id)?,
             get_all_cached_uids(&conn, account.id)?,
+            if reconcile {
+                get_window_uids(&conn, account.id)?
+            } else {
+                std::collections::HashMap::new()
+            },
         )
     };
     let datas = sync_folders_with_session(
@@ -3089,11 +3525,44 @@ async fn sync_inbox_with_session(
         account,
         &last_uids,
         &cached_uids,
+        &window_uids,
         Some("inbox"),
         50,
+        reconcile,
     )
     .await?;
-    let fetched: usize = datas.iter().map(|d| d.headers.len()).sum();
+    // "New" count for notifications: headers whose UID wasn't cached before
+    // (reconciling syncs also refetch the window — those aren't new mail).
+    let fetched: usize = datas
+        .iter()
+        .map(|d| {
+            d.headers
+                .iter()
+                .filter(|h| {
+                    !cached_uids
+                        .get(&d.mailbox_name)
+                        .map_or(false, |s| s.contains(&h.uid))
+                })
+                .count()
+        })
+        .sum();
+    // First sync of a freshly added account fetches the whole window —
+    // that's not "new mail" worth a toast (and races the initial sync).
+    let fetched = if cached_uids
+        .get("INBOX")
+        .map_or(true, |s| s.is_empty())
+        && fetched > 1
+    {
+        0
+    } else {
+        fetched
+    };
+    eprintln!(
+        "[idle] account {} sync snapshot cached_inbox={} fetched_new={}",
+        account.id,
+        cached_uids.get("INBOX").map_or(0, |s| s.len()),
+        fetched
+    );
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     for data in &datas {
         apply_sync_to_cache(
@@ -3105,16 +3574,107 @@ async fn sync_inbox_with_session(
             data.exists,
             &data.headers,
             data.flagged_uids.as_ref(),
+            data.server_uids.as_ref(),
         )?;
     }
     Ok(fetched)
+}
+
+/// Heuristic OTP/code extractor for mail bodies: finds digit sequences
+/// (4–8 digits, optionally space/dash-grouped) near keywords like
+/// code/OTP/verification, rejecting dates, amounts and long numbers.
+/// Returns the normalized code (separators stripped).
+fn extract_otp_code(text: &str) -> Option<String> {
+    const KEYWORDS: &[&str] = &[
+        "code", "otp", "verification", "verify", "pin", "passcode", "password",
+        "one-time", "one time", "expir", "login", "confirm", "authentication",
+        "security", "digit", "token",
+    ];
+    let bytes = text.as_bytes();
+    let mut best: Option<(i32, String)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // Maximal run: digits, optionally single-space/dash separated groups.
+        let start = i;
+        let mut end = i;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b.is_ascii_digit() {
+                end += 1;
+            } else if (b == b' ' || b == b'-')
+                && end + 1 < bytes.len()
+                && bytes[end + 1].is_ascii_digit()
+                && end > start
+            {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let raw = &text[start..end];
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        i = end;
+        if digits.len() < 4 || digits.len() > 8 {
+            continue;
+        }
+        // Reject dates (slash-adjacent) and decimals (digit '.' digit).
+        let before = text[..start].chars().last();
+        let after = text[end..].chars().next();
+        if before == Some('/') || after == Some('/') {
+            continue;
+        }
+        if after == Some('.')
+            && text[end + 1..].chars().next().map_or(false, |c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if matches!(before, Some('$' | '€' | '₹' | '£')) {
+            continue;
+        }
+        let ctx_before = &text[start.saturating_sub(48)..start];
+        let ctx_after = &text[end..(end + 48).min(text.len())];
+        let lower_before = ctx_before.to_lowercase();
+        let lower_after = ctx_after.to_lowercase();
+        let kw = |ctx: &str| KEYWORDS.iter().any(|k| ctx.contains(k));
+        let mut score = 0;
+        if kw(&lower_before) {
+            score += 3;
+        }
+        if kw(&lower_after) {
+            score += 2;
+        }
+        if digits.len() == 6 {
+            score += 1;
+        } else if digits.len() == 4 {
+            // Bare 4-digit years (1900–2099) are far more likely dates than
+            // codes unless a keyword sits right before them.
+            if let Ok(year) = digits.parse::<i32>() {
+                if (1900..=2099).contains(&year) && !kw(&lower_before) {
+                    continue;
+                }
+            }
+        }
+        if score >= 2 && best.as_ref().map_or(true, |(bs, _)| score > *bs) {
+            best = Some((score, digits));
+        }
+    }
+    best.map(|(_, code)| code)
 }
 
 /// Desktop notification for newly synced mail — backend-driven so it works
 /// while the window is minimized/asleep. Skipped when the window is focused
 /// (the list update + badge already say it all). Body shows the newest
 /// message's sender/subject from the cache.
-fn notify_new_mail(app: &tauri::AppHandle, account: &Account, fetched: usize) {
+async fn notify_new_mail(
+    app: &tauri::AppHandle,
+    account: &Account,
+    fetched: usize,
+    session: &mut async_imap::Session<TlsStream>,
+) {
     use tauri::Manager as _;
     use tauri_plugin_notification::NotificationExt as _;
     if fetched == 0 {
@@ -3128,39 +3688,81 @@ fn notify_new_mail(app: &tauri::AppHandle, account: &Account, fetched: usize) {
         return;
     }
 
-    let newest: Option<(String, String)> = {
+    // (id, uid, sender, subject) of the newest INBOX message — the id rides
+    // along as notification extra data so a click can open this exact mail.
+    let newest: Option<(i64, i64, String, String)> = {
         let db = app.state::<DbState>();
         let conn = db.conn.lock().ok();
         conn.and_then(|c| {
             c.query_row(
-                "SELECT COALESCE(NULLIF(m.from_name, ''), m.from_addr, 'Unknown sender'), \
-                 m.subject FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+                "SELECT m.id, m.uid, COALESCE(NULLIF(m.from_name, ''), m.from_addr, 'Unknown sender'), \
+                 COALESCE(m.subject, '(no subject)') FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
                  WHERE m.account_id = ?1 AND mb.folder = 'inbox' \
                  ORDER BY (m.timestamp IS NULL) ASC, m.timestamp DESC, m.id DESC LIMIT 1",
                 rusqlite::params![account.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "Unknown sender".to_string()), r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "(no subject)".to_string()))),
             )
             .ok()
         })
     };
 
+    eprintln!(
+        "[notify] account {} fetched={} newest_found={}",
+        account.id,
+        fetched,
+        newest.is_some()
+    );
+
+    // OTP detection: subject first, then the fetched body (best-effort on
+    // the watcher session). A detected code adds a "Copy code" button whose
+    // payload is the code itself.
+    let otp_code: Option<String> = match &newest {
+        Some((_mid, uid, _sender, subject)) => {
+            let mut code = extract_otp_code(subject);
+            if code.is_none() {
+                let _ = session.select("INBOX").await;
+                if let Ok(stream) = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])").await {
+                    if let Ok(fetches) = stream.try_collect::<Vec<_>>().await {
+                        if let Some(bytes) =
+                            fetches.first().and_then(|f| f.body())
+                        {
+                            if let Ok(parsed) = parse_full_message(bytes) {
+                                if let Some(body) = &parsed.body_text {
+                                    code = extract_otp_code(body);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            code
+        }
+        None => None,
+    };
+
     let notification = app.notification().builder();
     let notification = if fetched == 1 {
         match &newest {
-            Some((sender, subject)) => notification
+            Some((mid, _uid, sender, subject)) => notification
                 .title(format!("New mail — {sender}"))
-                .body(subject.clone()),
+                .body(subject.clone())
+                .extra("messageId", *mid),
             None => notification.title("New mail").body("1 new message"),
         }
     } else {
         match &newest {
-            Some((sender, subject)) => notification
+            Some((mid, _uid, sender, subject)) => notification
                 .title(format!("{fetched} new messages"))
-                .body(format!("Latest: {sender} — {subject}")),
+                .body(format!("Latest: {sender} — {subject}"))
+                .extra("messageId", *mid),
             None => notification
                 .title(format!("{fetched} new messages"))
                 .body(account.email.clone()),
         }
+    };
+    let notification = match otp_code {
+        Some(code) => notification.action_type_id("otp").extra("code", code),
+        None => notification,
     };
     let _ = notification.show();
 }
@@ -3185,10 +3787,14 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
         // Polling fallback: sync the delta on this session every minute
         // (backend-side, so it works while the webview is asleep), update
         // the badge, then tell the UI.
+        let mut tick = 0u32;
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            match sync_inbox_with_session(app, account, &mut session).await {
-                Ok(n) => notify_new_mail(app, account, n),
+            tick += 1;
+            // Reconcile (deletions/read-state) every 2nd poll (~2 min);
+            // light delta syncs in between.
+            match sync_inbox_with_session(app, account, &mut session, tick % 2 == 0).await {
+                Ok(n) => notify_new_mail(app, account, n, &mut session).await,
                 Err(e) => eprintln!("[idle] account {} poll sync failed: {e}", account.id),
             }
             refresh_badge_from_cache(app);
@@ -3196,42 +3802,59 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
         }
     }
 
-    let mut handle = session.idle();
-    handle
-        .init()
-        .await
-        .map_err(|e| format!("IDLE init failed: {e}"))?;
-    eprintln!("[idle] account {} IDLE active on INBOX", account.id);
-    let outcome = {
-        let (fut, _interrupt) = handle.wait_with_timeout(Duration::from_secs(25 * 60));
-        fut.await
-    };
-    let mut new_data = false;
-    match outcome {
-        Ok(IdleResponse::NewData(_)) => {
-            new_data = true;
+    // IDLE loop on one session: wait capped at 2 minutes. Gmail's IDLE
+    // push reliably fires for new arrivals but often NOT for flag changes
+    // or expunges made by other clients — so every wake (push OR timeout)
+    // runs a reconciling INBOX sync on this session, guaranteeing every
+    // change class converges within ~2 minutes. The whole session is
+    // recycled after ~25 minutes (routine OAuth re-auth, D17).
+    let session_started = std::time::Instant::now();
+    let mut first_cycle = true;
+    loop {
+        let mut handle = session.idle();
+        handle
+            .init()
+            .await
+            .map_err(|e| format!("IDLE init failed: {e}"))?;
+        if first_cycle {
+            eprintln!("[idle] account {} IDLE active on INBOX", account.id);
+            first_cycle = false;
         }
-        Ok(_) => {}
-        Err(e) => return Err(format!("IDLE wait failed: {e}")),
-    }
-    let mut session = handle
-        .done()
-        .await
-        .map_err(|e| format!("IDLE DONE failed: {e}"))?;
-    if new_data {
-        // Sync the delta on this very session (no re-login), then tell the
-        // UI — by emit time the cache already holds the new mail.
-        match sync_inbox_with_session(app, account, &mut session).await {
-            Ok(n) => {
-                eprintln!("[idle] account {} synced {n} on existing session", account.id);
-                notify_new_mail(app, account, n);
+        let outcome = {
+            let (fut, _interrupt) =
+                handle.wait_with_timeout(Duration::from_secs(120));
+            fut.await
+        };
+        session = handle
+            .done()
+            .await
+            .map_err(|e| format!("IDLE DONE failed: {e}"))?;
+        match outcome {
+            Ok(IdleResponse::NewData(_)) | Ok(IdleResponse::Timeout) => {
+                match sync_inbox_with_session(app, account, &mut session, true).await {
+                    Ok(n) => {
+                        eprintln!(
+                            "[idle] account {} synced {n} new on existing session",
+                            account.id
+                        );
+                        notify_new_mail(app, account, n, &mut session).await;
+                    }
+                    Err(e) => {
+                        eprintln!("[idle] account {} session sync failed: {e}", account.id)
+                    }
+                }
+                // Badge from the backend: correct even if the webview is asleep.
+                refresh_badge_from_cache(app);
+                let _ = app.emit("mail-changed", account.id);
             }
-            Err(e) => eprintln!("[idle] account {} session sync failed: {e}", account.id),
+            Ok(_) => {}
+            Err(e) => return Err(format!("IDLE wait failed: {e}")),
         }
-        // Badge from the backend: correct even if the webview is asleep.
-        refresh_badge_from_cache(app);
-        eprintln!("[idle] account {} new data — emitting mail-changed", account.id);
-        let _ = app.emit("mail-changed", account.id);
+        if session_started.elapsed() >= Duration::from_secs(25 * 60) {
+            break;
+        }
+        // Loop: re-enter IDLE on the same session (still SELECTed on INBOX;
+        // sync_inbox_with_session re-selects as part of its folder sync).
     }
     let _ = session.logout().await;
     Ok(())
@@ -3577,6 +4200,41 @@ fn set_taskbar_badge(app: tauri::AppHandle, count: u32) -> Result<(), String> {
     apply_taskbar_badge(&app, count)
 }
 
+#[tauri::command]
+fn get_app_version(app: tauri::AppHandle) -> String {
+    use tauri::Manager as _;
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+fn get_close_to_tray(app: tauri::AppHandle) -> bool {
+    use tauri::Manager as _;
+    app.try_state::<AppState>()
+        .and_then(|s| s.close_to_tray.lock().ok().map(|v| *v))
+        .unwrap_or(true)
+}
+
+#[tauri::command]
+fn set_close_to_tray(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, DbState>,
+    enabled: bool,
+) -> Result<(), String> {
+    use tauri::Manager as _;
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut slot) = state.close_to_tray.lock() {
+            *slot = enabled;
+        }
+    }
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('close_to_tray', ?1)",
+        rusqlite::params![if enabled { "1" } else { "0" }],
+    )
+    .map_err(|e| format!("saving close_to_tray setting: {e}"))?;
+    Ok(())
+}
+
 /// Total INBOX unread across all accounts, straight from the cache — the
 /// backend counterpart of the frontend's badge push.
 fn total_unread_count(app: &tauri::AppHandle) -> Option<u32> {
@@ -3586,6 +4244,7 @@ fn total_unread_count(app: &tauri::AppHandle) -> Option<u32> {
     let n: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
+             JOIN accounts a ON a.id = m.account_id \
              WHERE mb.folder = 'inbox' AND m.is_read = 0 AND m.flagged_only = 0",
             [],
             |r| r.get(0),
@@ -3595,8 +4254,22 @@ fn total_unread_count(app: &tauri::AppHandle) -> Option<u32> {
 }
 
 fn refresh_badge_from_cache(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
     if let Some(total) = total_unread_count(app) {
         let _ = apply_taskbar_badge(app, total);
+        // Keep the tray tooltip in sync (also how tray-focused users see it).
+        if let Some(st) = app.try_state::<TrayState>() {
+            if let Ok(slot) = st.icon.lock() {
+                if let Some(tray) = slot.as_ref() {
+                    let tip = if total == 0 {
+                        "One Mail".to_string()
+                    } else {
+                        format!("One Mail — {total} unread")
+                    };
+                    let _ = tray.set_tooltip(Some(tip.as_str()));
+                }
+            }
+        }
     }
 }
 
@@ -4035,6 +4708,15 @@ mod tests {
 
         let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
         conn.execute_batch(ACCOUNTS_SCHEMA).expect("create schema");
+        conn.execute(
+            "INSERT INTO accounts (id, provider, email, display_name, imap_host, imap_port, \
+             imap_security, smtp_host, smtp_port, smtp_security, imap_username, smtp_username, \
+             preset_variant, auth_type, color) VALUES (7, 'gmail', 'a@example.com', '', \
+             'imap.gmail.com', 993, 'implicit-tls', 'smtp.gmail.com', 587, 'starttls', \
+             'a@example.com', 'a@example.com', 'gmail', 'oauth2', '#EA4335')",
+            [],
+        )
+        .expect("insert test account row");
 
         let account = Account {
             id: 7,
@@ -4072,28 +4754,55 @@ mod tests {
 
         // First sync: 2 new messages, last_uid advances to 11.
         let (fetched, last) =
-            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 2, &[header(10), header(11)], None)
+            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 2, &[header(10), header(11)], None, None)
                 .expect("apply first sync");
         assert_eq!((fetched, last), (2, 11));
         assert_eq!(count(&conn), 2);
 
         // Re-applying the same UIDs dedupes (upsert), last_uid unchanged.
         let (fetched, last) =
-            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 2, &[header(10), header(11)], None)
+            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 2, &[header(10), header(11)], None, None)
                 .expect("apply duplicate sync");
         assert_eq!((fetched, last), (2, 11));
         assert_eq!(count(&conn), 2);
 
         // Incremental: one newer UID.
         let (fetched, last) =
-            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 3, &[header(12)], None)
+            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(111), 3, &[header(12)], None, None)
                 .expect("apply incremental sync");
         assert_eq!((fetched, last), (1, 12));
         assert_eq!(count(&conn), 3);
 
+        // External star: uid 11 starred in webmail while already cached —
+        // the server FLAGGED set alone (no header refetch) must set its flag.
+        let flagged_now: std::collections::HashSet<u32> = [11].into_iter().collect();
+        apply_sync_to_cache(
+            &conn, &account, "INBOX", "inbox", Some(111), 3, &[],
+            Some(&flagged_now), None,
+        )
+        .expect("apply external star");
+        let flag11: i64 = conn
+            .query_row(
+                "SELECT is_flagged FROM messages WHERE mailbox_id = 1 AND uid = 11",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query uid 11 flag");
+        assert_eq!(flag11, 1);
+
+        // Deletion reconciliation: uid 11 expunged server-side (webmail)
+        // disappears from the cache on the next reconciling sync.
+        let server_uids: std::collections::HashSet<u32> = [10, 12].into_iter().collect();
+        apply_sync_to_cache(
+            &conn, &account, "INBOX", "inbox", Some(111), 2, &[], None,
+            Some(&server_uids),
+        )
+        .expect("apply reconciliation");
+        assert_eq!(count(&conn), 2);
+
         // UIDVALIDITY change resets the mailbox cache.
         let (fetched, last) =
-            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(222), 1, &[header(20)], None)
+            apply_sync_to_cache(&conn, &account, "INBOX", "inbox", Some(222), 1, &[header(20)], None, None)
                 .expect("apply after uidvalidity reset");
         assert_eq!((fetched, last), (1, 20));
         assert_eq!(count(&conn), 1);
@@ -4131,6 +4840,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn otp_extraction_finds_codes_and_rejects_dates_amounts() {
+        use super::extract_otp_code;
+        assert_eq!(
+            extract_otp_code("Your verification code is 483920. It expires in 10 minutes."),
+            Some("483920".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("OTP: 4821\nDo not share."),
+            Some("4821".to_string())
+        );
+        assert_eq!(
+            extract_otp_code("Enter code 48 39 20 to continue"),
+            Some("483920".to_string())
+        );
+        // Dates and amounts with code-ish context should not win.
+        assert_eq!(
+            extract_otp_code("On 12/07/2026 your verification code is 7392. Total $1,240.00"),
+            Some("7392".to_string())
+        );
+        // No keyword, no code.
+        assert_eq!(extract_otp_code("Meeting at 12345 Main Street, room 2024"), None);
+        assert_eq!(extract_otp_code("Invoice 8841 due 2026-01-15"), None);
+        assert_eq!(extract_otp_code("Your login PIN is 905317. Valid for 5 minutes."), Some("905317".to_string()));
     }
 
     #[test]
@@ -4330,7 +5065,7 @@ fn ensure_notification_identity() {
     }
 
     unsafe {
-        let mut wide_app_id: Vec<u16> = APP_ID.encode_utf16().chain([0]).collect();
+        let wide_app_id: Vec<u16> = APP_ID.encode_utf16().chain([0]).collect();
         let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide_app_id.as_ptr()));
 
         let Some(appdata) = std::env::var_os("APPDATA") else {
@@ -4410,6 +5145,21 @@ pub fn run() {
     #[cfg(windows)]
     ensure_notification_identity();
     tauri::Builder::default()
+        // Single-instance first: a second launch focuses the running
+        // (possibly tray-hidden) window instead of spawning a duplicate
+        // process with competing IDLE watchers and DB locks.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            use tauri::Manager as _;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
@@ -4469,6 +5219,16 @@ pub fn run() {
                     [],
                 );
             }
+            // Orphan cleanup: rows whose account was deleted mid-sync by a
+            // racing apply (pre-guard) — remove once at startup.
+            let _ = conn.execute(
+                "DELETE FROM messages WHERE account_id NOT IN (SELECT id FROM accounts)",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM mailboxes WHERE account_id NOT IN (SELECT id FROM accounts)",
+                [],
+            );
             app.manage(DbState {
                 conn: Mutex::new(conn),
             });
@@ -4482,11 +5242,158 @@ pub fn run() {
                     let _ = window.set_icon(icon);
                 }
             }
+            // Notification actions: body tap -> focus + open that exact
+            // message (id in toast extra); "Copy code" button -> clipboard.
+            {
+                use tauri_plugin_notification::NotificationExt as _;
+                let _ = app.notification().register_action_types(vec![
+                    tauri_plugin_notification::ActionType::builder("otp")
+                        .actions(vec![
+                            tauri_plugin_notification::Action::builder(
+                                "copy-code",
+                                "Copy code",
+                            )
+                            .build(),
+                        ])
+                        .build(),
+                ]);
+                let handle = app.handle().clone();
+                let _ = app.notification().on_action(move |performed| {
+                    use tauri::Emitter as _;
+                    let extra = performed.notification().map(|n| n.extra().clone());
+                    if performed.action_id() == "copy-code" {
+                        if let Some(code) = extra
+                            .as_ref()
+                            .and_then(|e| e.get("code"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let code = code.to_string();
+                            match arboard::Clipboard::new()
+                                .and_then(|mut cb| cb.set_text(code.clone()))
+                            {
+                                Ok(()) => {
+                                    let _ = handle.emit("otp-copied", code);
+                                }
+                                Err(e) => {
+                                    eprintln!("[notify] clipboard copy failed: {e}")
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    let Some(mid) = extra
+                        .as_ref()
+                        .and_then(|e| e.get("messageId"))
+                        .and_then(|v| v.as_i64())
+                    else {
+                        return;
+                    };
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                    let _ = handle.emit("open-message", mid);
+                });
+            }
+            // Close-to-tray setting (persisted in meta; default on).
+            {
+                let close_to_tray = app
+                    .try_state::<DbState>()
+                    .and_then(|db| {
+                        db.conn.lock().ok().and_then(|conn| {
+                            conn.query_row(
+                                "SELECT value FROM meta WHERE key = 'close_to_tray'",
+                                [],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                        })
+                    })
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut slot) = state.close_to_tray.lock() {
+                        *slot = close_to_tray;
+                    }
+                }
+            }
+            // System tray: Open (focus) / Exit (real quit). The close button
+            // hides to this tray when close_to_tray is on (WhatsApp-style).
+            {
+                use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+                use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+                let open_item = MenuItem::with_id(app, "open", "Open One Mail", true, None::<&str>);
+                let quit_item = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>);
+                if let (Ok(open_item), Ok(sep), Ok(quit_item)) = (
+                    open_item,
+                    PredefinedMenuItem::separator(app),
+                    quit_item,
+                ) {
+                    if let Ok(menu) = Menu::with_items(app, &[&open_item, &sep, &quit_item]) {
+                        let mut builder = TrayIconBuilder::new().tooltip("One Mail");
+                        if let Some(icon) = app.default_window_icon().cloned() {
+                            builder = builder.icon(icon);
+                        }
+                        let builder = builder
+                            .menu(&menu)
+                            .on_menu_event(|app, event| {
+                                use tauri::Manager as _;
+                                match event.id().as_ref() {
+                                    "open" => {
+                                        if let Some(w) = app.get_webview_window("main") {
+                                            let _ = w.unminimize();
+                                            let _ = w.show();
+                                            let _ = w.set_focus();
+                                        }
+                                    }
+                                    "quit" => app.exit(0),
+                                    _ => {}
+                                }
+                            })
+                            .on_tray_icon_event(|tray, event| {
+                                if let TrayIconEvent::Click {
+                                    button: MouseButton::Left,
+                                    ..
+                                } = event
+                                {
+                                    use tauri::Manager as _;
+                                    let app = tray.app_handle();
+                                    if let Some(w) = app.get_webview_window("main") {
+                                        let _ = w.unminimize();
+                                        let _ = w.show();
+                                        let _ = w.set_focus();
+                                    }
+                                }
+                            });
+                        match builder.build(app) {
+                            Ok(tray) => {
+                                if let Some(st) = app.try_state::<TrayState>() {
+                                    if let Ok(mut slot) = st.icon.lock() {
+                                        *slot = Some(tray);
+                                    }
+                                }
+                            }
+                            Err(e) => eprintln!("[tray] failed to create tray icon: {e}"),
+                        }
+                    }
+                }
+            }
+            // Launched by autostart (login): stay in the tray, no window.
+            if std::env::args().any(|a| a == "--autostart") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             Ok(())
         })
         .manage(AppState {
             pending: Mutex::new(None),
             cancel: Mutex::new(None),
+            close_to_tray: Mutex::new(true),
+        })
+        .manage(TrayState {
+            icon: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             fetch_gmail_headers,
@@ -4509,13 +5416,18 @@ pub fn run() {
             get_unread_counts,
             search_messages,
             sync_all_accounts,
+            refresh_all_progressively,
             sync_account_inbox,
             fetch_message_detail,
+            prefetch_message_detail,
             set_message_read,
             set_message_flagged,
             move_message,
             start_live_watchers,
             set_taskbar_badge,
+            get_app_version,
+            get_close_to_tray,
+            set_close_to_tray,
             save_attachment,
             send_email
         ])
@@ -4525,8 +5437,51 @@ pub fn run() {
         // makes the list catch up the instant the window comes back.
         .on_window_event(|window, event| {
             use tauri::Emitter as _;
-            if matches!(event, tauri::WindowEvent::Focused(true)) {
-                let _ = window.emit("app-focused", ());
+            use tauri::Manager as _;
+            match event {
+                tauri::WindowEvent::Focused(true) => {
+                    let _ = window.emit("app-focused", ());
+                }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    // Close button -> hide to tray (background) when the
+                    // setting is on; the tray Exit menu is the real quit.
+                    let app = window.app_handle();
+                    let close_to_tray = app
+                        .try_state::<AppState>()
+                        .and_then(|s| s.close_to_tray.lock().ok().map(|v| *v))
+                        .unwrap_or(false);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        // One-time hint so nobody wonders where the app went.
+                        if let Some(db) = app.try_state::<DbState>() {
+                            let already = db.conn.lock().map(|conn| {
+                                conn.query_row(
+                                    "SELECT value FROM meta WHERE key = 'tray_hint_shown'",
+                                    [],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .is_ok()
+                            }).unwrap_or(true);
+                            if !already {
+                                if let Ok(conn) = db.conn.lock() {
+                                    let _ = conn.execute(
+                                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('tray_hint_shown', '1')",
+                                        [],
+                                    );
+                                }
+                                use tauri_plugin_notification::NotificationExt as _;
+                                let _ = app
+                                    .notification()
+                                    .builder()
+                                    .title("One Mail is still running")
+                                    .body("Click the tray icon to open it, or right-click it and choose Exit to quit.")
+                                    .show();
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())

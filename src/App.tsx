@@ -5,6 +5,11 @@ import {
   isPermissionGranted,
   requestPermission,
 } from "@tauri-apps/plugin-notification";
+import {
+  disable as autostartDisable,
+  enable as autostartEnable,
+  isEnabled as autostartIsEnabled,
+} from "@tauri-apps/plugin-autostart";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { marked } from "marked";
 import "./App.css";
@@ -323,6 +328,40 @@ function StarIcon() {
   );
 }
 
+function PlusIcon() {
+  return (
+    <svg
+      className="inline-icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+
+function SettingsGearIcon() {
+  return (
+    <svg
+      className="inline-icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3.2" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
+  );
+}
+
 function EyeIcon() {
   return (
     <svg
@@ -509,6 +548,12 @@ function App() {
   const [messages, setMessages] = useState<UnifiedMessage[]>([]);
   // Per-account INBOX unread counts (Phase 5): sidebar badges + title total.
   const [unreadCounts, setUnreadCounts] = useState<AccountUnreadCount[]>([]);
+  // Background behavior: launch at login (hidden to tray) + close hides to
+  // tray instead of quitting. Both opt-in user settings.
+  const [runOnStartup, setRunOnStartup] = useState(false);
+  const [closeToTray, setCloseToTray] = useState(true);
+  const [showSettings, setShowSettings] = useState(false);
+  const [appVersion, setAppVersion] = useState("");
   const [fetchErrors, setFetchErrors] = useState<AccountFetchError[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -621,6 +666,7 @@ function App() {
 
   // Add-account form
   const [showAdd, setShowAdd] = useState(false);
+  const addFormRef = useRef<HTMLFormElement | null>(null);
   const [formProvider, setFormProvider] = useState("gmail");
   const [formVariant, setFormVariant] = useState("");
   const [formEmail, setFormEmail] = useState("");
@@ -652,6 +698,18 @@ function App() {
   const isOauth = selectedPreset?.authType === "oauth2";
 
   const syncInFlightRef = useRef(false);
+  // True while a user-visible refresh (progressive) is running — gates the
+  // sync-progress status text so background syncs stay silent.
+  const manualSyncRef = useRef(false);
+  const silentTickRef = useRef(0);
+  // Hover-prefetch (like Next.js link prefetching): ids already prefetched
+  // this session, plus the pending dwell timer.
+  const prefetchedRef = useRef<Set<number>>(new Set());
+  const prefetchTimerRef = useRef<number | null>(null);
+  // A refresh requested while a sync is already in flight must not vanish:
+  // remember it and run it as soon as the current sync finishes.
+  const pendingSyncRef = useRef(false);
+  const pendingSyncOptsRef = useRef<{ silent?: boolean } | undefined>(undefined);
 
   const loadUnreadCounts = useCallback(async () => {
     try {
@@ -726,18 +784,35 @@ function App() {
   // never flash UI chrome.
   const syncAndReload = useCallback(
     async (opts?: { silent?: boolean }) => {
-      if (syncInFlightRef.current) return;
+      if (syncInFlightRef.current) {
+        pendingSyncRef.current = true;
+        pendingSyncOptsRef.current = opts;
+        return;
+      }
       const silent = opts?.silent ?? false;
       syncInFlightRef.current = true;
+      manualSyncRef.current = !silent;
       if (!silent) {
         setLoading(true);
         setError(null);
+        setStatus(null);
         setSyncStatus("Syncing accounts…");
       }
       try {
-        const result = await invoke<SyncAllResult>("sync_all_accounts", {
-          limit: 50,
-        });
+        // Manual Refresh/startup: progressive per-account/per-folder sync
+        // (current view updates first, rest follows) with deletion
+        // reconciliation. Silent polls stay light, except every 15th tick
+        // (~30 min) which reconciles other folders' deletions/read-state.
+        if (silent) silentTickRef.current += 1;
+        const result = silent
+          ? await invoke<SyncAllResult>("sync_all_accounts", {
+              limit: 50,
+              reconcile: silentTickRef.current % 15 === 0,
+            })
+          : await invoke<SyncAllResult>("refresh_all_progressively", {
+              preferredAccountId: accountFilterRef.current,
+              reconcile: true,
+            });
         setFetchErrors(result.errors);
         await loadAccountsAndCache();
         if (!silent) {
@@ -757,8 +832,17 @@ function App() {
       } catch (e) {
         if (!silent) setError(String(e));
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent) {
+          setLoading(false);
+          manualSyncRef.current = false;
+        }
         syncInFlightRef.current = false;
+        if (pendingSyncRef.current) {
+          pendingSyncRef.current = false;
+          const pendingOpts = pendingSyncOptsRef.current;
+          pendingSyncOptsRef.current = undefined;
+          void syncRef.current(pendingOpts);
+        }
       }
     },
     [loadAccountsAndCache],
@@ -819,6 +903,51 @@ function App() {
     };
   }, [reloadMessages, loadUnreadCounts]);
 
+  // Progressive refresh progress: each folder lands in the cache one by
+  // one — reload the visible list/counts as they arrive and narrate the
+  // manual refresh ("Syncing <account> — <folder>…").
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<{
+      accountId: number;
+      email: string;
+      folder: string;
+      fetched: number;
+    }>("sync-progress", (event) => {
+      if (manualSyncRef.current) {
+        setSyncStatus(
+          `Syncing ${event.payload.email} — ${event.payload.folder}…`,
+        );
+      }
+      void reloadMessages();
+      void loadUnreadCounts();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [reloadMessages, loadUnreadCounts]);
+
+  // "Copy code" button on a notification toast -> clipboard done (backend).
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<string>("otp-copied", (event) => {
+      pushToast("success", `Code copied: ${event.payload}`);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [pushToast]);
+
   // Polling safety net (the plan's IDLE fallback): if IDLE silently fails
   // on some server/session, mail still arrives within ~2 minutes instead
   // of only on manual Refresh. Silent sync = no spinner/status flash;
@@ -858,6 +987,52 @@ function App() {
       }
     })();
   }, []);
+
+  // Background-mode settings: read current startup/close-to-tray state.
+  useEffect(() => {
+    void autostartIsEnabled()
+      .then((v) => setRunOnStartup(v))
+      .catch(() => {});
+    void invoke<boolean>("get_close_to_tray")
+      .then((v) => setCloseToTray(v))
+      .catch(() => {});
+    void invoke<string>("get_app_version")
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
+  }, []);
+
+  const toggleRunOnStartup = useCallback(async () => {
+    const next = !runOnStartup;
+    setRunOnStartup(next);
+    try {
+      if (next) await autostartEnable();
+      else await autostartDisable();
+    } catch (e) {
+      setRunOnStartup(!next);
+      setError(String(e));
+    }
+  }, [runOnStartup]);
+
+  const toggleCloseToTray = useCallback(async () => {
+    const next = !closeToTray;
+    setCloseToTray(next);
+    try {
+      await invoke("set_close_to_tray", { enabled: next });
+    } catch (e) {
+      setCloseToTray(!next);
+      setError(String(e));
+    }
+  }, [closeToTray]);
+
+  // Opening the Add form (or switching provider inside it) scrolls the
+  // whole form into view — no hunting below the fold for the sign-in button.
+  useEffect(() => {
+    if (!showAdd) return;
+    const t = window.setTimeout(() => {
+      addFormRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [showAdd, formProvider]);
 
   // Follow the OS preferred text size (Windows TextScaleFactor / GNOME
   // text-scaling-factor) while keeping IBM Plex Mono: CSS rem sizes scale
@@ -907,14 +1082,30 @@ function App() {
       await openUrl(authUrl);
       setStatus(`Waiting for ${label} sign-in to complete in the browser…`);
       const email = await invoke<string>(oauthCmds("complete"));
-      setStatus(
-        email
-          ? `Signed in as ${email}. Loading messages…`
-          : `Signed in with ${label}. Confirm your email, then add the account.`,
-      );
       if (email) setFormEmail(email);
-      setOauthSignedIn(true);
-      await loadAll();
+      // OAuth done -> onboard immediately: create the account from the
+      // verified identity and land on its inbox (no second Add click).
+      // If creation fails (e.g. email mismatch), fall back to the manual
+      // Add button with the mismatch message shown.
+      try {
+        const created = await invoke<Account>("add_account", {
+          provider: formProvider,
+          email: email || formEmail,
+          displayName: formName || undefined,
+          presetVariant: formVariant || undefined,
+        });
+        setOauthSignedIn(false);
+        setShowAdd(false);
+        selectAccount(created.id);
+        setActiveTab("inbox");
+        setStatus(`Signed in as ${created.email}. Loading messages…`);
+        await loadAll();
+      } catch (addErr) {
+        setOauthSignedIn(true);
+        setStatus(
+          `Signed in${email ? ` as ${email}` : ""} — ${String(addErr)}`,
+        );
+      }
     } catch (e) {
       const msg = String(e);
       if (msg.toLowerCase().includes("cancel")) {
@@ -927,7 +1118,7 @@ function App() {
     } finally {
       setSigningIn(false);
     }
-  }, [loadAll, oauthCmds, formProvider]);
+  }, [loadAll, oauthCmds, formProvider, formEmail, formName, formVariant]);
 
   const cancelSignIn = useCallback(async () => {
     try {
@@ -969,7 +1160,7 @@ function App() {
 
   const addAccount = () =>
     act("Adding account", async () => {
-      await invoke("add_account", {
+      const created = await invoke<Account>("add_account", {
         provider: formProvider,
         email: formEmail,
         displayName: formName || undefined,
@@ -979,6 +1170,10 @@ function App() {
       setFormPassword("");
       setOauthSignedIn(false);
       setShowAdd(false);
+      // Land on the new account (and sync it first) instead of watching
+      // the previously selected account's folders go by.
+      selectAccount(created.id);
+      setActiveTab("inbox");
       await loadAll();
     });
 
@@ -998,30 +1193,85 @@ function App() {
 
   // --- Phase 4: reading + compose handlers ------------------------------------
 
-  const openMessage = useCallback(async (m: UnifiedMessage) => {
-    setSelectedMessageId(m.id);
-    setDetail(null);
-    setSavedPaths({});
-    setAttachmentError(null);
-    setDetailLoading(true);
-    setStatus(null);
-    try {
-      const d = await invoke<MessageDetail>("fetch_message_detail", {
-        messageId: m.id,
-      });
-      setDetail(d);
-      // Opening marks the message read on the server (backend), so reflect
-      // that in the row + unread counts right away.
-      setMessages((prev) =>
-        prev.map((x) => (x.id === m.id ? { ...x, unread: false } : x)),
-      );
-      void loadUnreadCounts();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setDetailLoading(false);
+  // Loads a message by cache id — shared by row clicks and notification
+  // clicks (the toast carries the message id; the account may differ from
+  // the currently selected one, so adopt its account when it arrives).
+  const loadDetailById = useCallback(
+    async (id: number) => {
+      setSelectedMessageId(id);
+      setDetail(null);
+      setSavedPaths({});
+      setAttachmentError(null);
+      setDetailLoading(true);
+      setStatus(null);
+      try {
+        const d = await invoke<MessageDetail>("fetch_message_detail", {
+          messageId: id,
+        });
+        setDetail(d);
+        if (d.accountId !== accountFilterRef.current) {
+          selectAccount(d.accountId);
+        }
+        // Opening marks the message read on the server (backend), so reflect
+        // that in the row + unread counts right away.
+        setMessages((prev) =>
+          prev.map((x) => (x.id === id ? { ...x, unread: false } : x)),
+        );
+        void loadUnreadCounts();
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    [loadUnreadCounts, selectAccount],
+  );
+
+  const openMessage = useCallback(
+    async (m: UnifiedMessage) => {
+      await loadDetailById(m.id);
+    },
+    [loadDetailById],
+  );
+
+  // Hover prefetch: after a short dwell on a row, fetch+cache its body in
+  // the background (backend peek — does NOT mark read), so clicking feels
+  // instant. Dwell avoids firing on scroll-through hovers.
+  const schedulePrefetch = useCallback((id: number) => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
     }
-  }, [loadUnreadCounts]);
+    if (prefetchedRef.current.has(id)) return;
+    prefetchTimerRef.current = window.setTimeout(() => {
+      prefetchTimerRef.current = null;
+      prefetchedRef.current.add(id);
+      void invoke("prefetch_message_detail", { messageId: id }).catch(() => {});
+    }, 250);
+  }, []);
+
+  const cancelPrefetch = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+
+  // Notification click: the backend focused the window and emitted the
+  // message id — open it directly, wherever it lives.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<number>("open-message", (event) => {
+      void loadDetailById(event.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [loadDetailById]);
 
   const closeDetail = useCallback(async () => {
     setSelectedMessageId(null);
@@ -1170,6 +1420,7 @@ function App() {
     (id: number | null) => {
       selectAccount(id);
       setActiveTab("inbox");
+      setShowSettings(false);
       setSelectedMessageId(null);
       setDetail(null);
       setError(null);
@@ -1347,6 +1598,7 @@ function App() {
 
           {showAdd && (
             <form
+              ref={addFormRef}
               className="add-form"
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1489,8 +1741,23 @@ function App() {
           aria-label="Add account"
           title="Add account"
         >
-          <span className="plus">+</span>{" "}
+          <PlusIcon />
           <span className="add-label">Add account</span>
+        </button>
+
+        <button
+          type="button"
+          className="settings-btn"
+          title="Settings"
+          aria-label="Settings"
+          onClick={() => {
+            setShowSettings(true);
+            setSelectedMessageId(null);
+            setDetail(null);
+          }}
+        >
+          <SettingsGearIcon />
+          <span className="settings-label">Settings</span>
         </button>
       </aside>
 
@@ -1590,6 +1857,62 @@ function App() {
         </header>
 
         <div className="content">
+          {showSettings ? (
+            <section className="settings-page">
+              <div className="reading-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowSettings(false)}
+                >
+                  ← Back
+                </button>
+              </div>
+              <h2 className="settings-title">Settings</h2>
+
+              <section className="settings-section">
+                <h3>Background</h3>
+                <label className="setting-row">
+                  <input
+                    type="checkbox"
+                    checked={runOnStartup}
+                    onChange={() => void toggleRunOnStartup()}
+                  />
+                  <span>
+                    Run on startup
+                    <small>
+                      Launch One Mail automatically when you sign in to your
+                      PC (starts hidden in the system tray).
+                    </small>
+                  </span>
+                </label>
+                <label className="setting-row">
+                  <input
+                    type="checkbox"
+                    checked={closeToTray}
+                    onChange={() => void toggleCloseToTray()}
+                  />
+                  <span>
+                    Run in background
+                    <small>
+                      Closing the window hides One Mail to the system tray
+                      instead of quitting — mail, badge, and notifications
+                      keep working. Use Exit in the tray menu to quit fully.
+                    </small>
+                  </span>
+                </label>
+              </section>
+
+              <section className="settings-section">
+                <h3>About</h3>
+                <div className="setting-row static">
+                  <span>Version</span>
+                  <span className="setting-value">{appVersion || "—"}</span>
+                </div>
+              </section>
+            </section>
+          ) : (
+            <>
           {selectedMessageId === null && (
           <nav className="tabs" aria-label="Mail folders">
             {TABS.map((t) => (
@@ -1857,7 +2180,14 @@ function App() {
                       className={m.unread ? "message-row unread" : "message-row"}
                       title={`${m.provider} · ${m.email}`}
                       tabIndex={0}
-                      onClick={() => void openMessage(m)}
+                      onMouseEnter={() => schedulePrefetch(m.id)}
+                      onMouseLeave={cancelPrefetch}
+                      onFocus={() => schedulePrefetch(m.id)}
+                      onBlur={cancelPrefetch}
+                      onClick={() => {
+                        cancelPrefetch();
+                        void openMessage(m);
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
@@ -1892,6 +2222,8 @@ function App() {
                 </ul>
               </section>
             )))}
+            </>
+          )}
         </div>
       </section>
 
