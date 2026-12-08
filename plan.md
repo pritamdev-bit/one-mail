@@ -289,6 +289,8 @@ Each phase ends with something you can run. Do not start the next phase until "D
 
 **Done when:** a fresh Windows, Mac and Linux machine can each install the app and add an account.
 
+*(Status 2026-12-08 — Windows v1.0.0 built and verified: NSIS per-user installer (`One Mail_1.0.0_x64-setup.exe`, ~3.8 MiB, unsigned) produced by `npm run tauri build`; the release exe (run from outside `target/`) verified loading under the new strict CSP, with tray/background mode, badge, and IDLE watchers working. Bundle metadata set (Productivity category — note Tauri's valid category list — publisher/descriptions, currentUser install mode). Remaining: macOS/Linux bundles (CI or hardware), code signing/notarization for public distribution (unsigned builds will trip SmartScreen/Gatekeeper), and wiring the Tauri updater (signing keys + release endpoint) behind the Settings page's future "Check for updates".)*
+
 ### Phase 8 (finishing touch): Themes
 
 The **last finishing touch** before release (decided 2026-12-06): a theme system with switchable themes (see §16). The current orange dark theme stays **primary** — it is the default on first launch and the look all previous phases are built against. No feature work waits on this: earlier phases simply avoid hardcoding colors when touching styles, so theming stays a CSS-variable swap.

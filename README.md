@@ -14,8 +14,8 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 | 3 — Local cache + incremental sync | ✅ |
 | 4 — Read, send, reply | ✅ |
 | 5 — Everyday features (IDLE, folders, search, delete/archive) | ✅ (folder sync + FTS verified live; IDLE/move UI checks pending) |
-| 6 — Outlook.com OAuth2 | 🚧 planned |
-| 7 — Packaging, signing, auto-update | 🚧 planned |
+| 6 — Outlook.com OAuth2 | 🚧 implemented, UI parked as "Coming soon" pending live Entra verification |
+| 7 — Packaging, signing, auto-update | 🚧 Windows 1.0.0 installer built (unsigned); macOS/Linux + signing pending |
 | 8 — Themes (finishing touch) | 🚧 planned |
 
 ## Features (through Phase 5)
@@ -40,6 +40,15 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 npm install
 npm run tauri dev
 ```
+
+### Windows installer (v1.0.0)
+
+`npm run tauri build` produces a per-user NSIS installer at
+`src-tauri/target/release/bundle/nsis/One Mail_1.0.0_x64-setup.exe` (~3.8 MiB).
+It is **unsigned**, so SmartScreen may warn about an unknown publisher
+("More info → Run anyway") until code signing is set up. Installed data
+(SQLite cache) lives in `%APPDATA%\com.local.onemail\`; account secrets stay
+in the Windows Credential Manager. Uninstall via Settings → Apps.
 
 Other useful commands:
 

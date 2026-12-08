@@ -2413,7 +2413,7 @@ fn folder_candidates(provider: &str) -> Vec<(&'static str, Vec<&'static str>)> {
 #[allow(clippy::too_many_arguments)]
 async fn sync_one_folder_with_session(
     session: &mut async_imap::Session<TlsStream>,
-    account: &Account,
+    _account: &Account,
     logical: &'static str,
     candidates: &[&str],
     last_uids: &std::collections::HashMap<String, (Option<i64>, i64)>,
@@ -4254,7 +4254,6 @@ fn set_taskbar_badge(app: tauri::AppHandle, count: u32) -> Result<(), String> {
 
 #[tauri::command]
 fn get_app_version(app: tauri::AppHandle) -> String {
-    use tauri::Manager as _;
     app.package_info().version.to_string()
 }
 
@@ -5095,7 +5094,7 @@ fn ensure_notification_identity() {
         )
         .is_ok()
         {
-            let set_sz = |name: &str, value: &str| unsafe {
+            let set_sz = |name: &str, value: &str| {
                 let wide: Vec<u16> = value.encode_utf16().chain([0]).collect();
                 let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
                 let name_wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
