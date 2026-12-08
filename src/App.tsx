@@ -708,6 +708,18 @@ function App() {
   // Hover-prefetch (like Next.js link prefetching): ids already prefetched
   // this session, plus the pending dwell timer.
   const prefetchedRef = useRef<Set<number>>(new Set());
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // The native clear (×) button on type=search fires a `search` event, not
+  // React's onChange: without listening for it, the app keeps the old query
+  // (and its empty results) while the box looks cleared.
+  useEffect(() => {
+    const el = searchInputRef.current;
+    if (!el) return;
+    const handler = () => setSearchQuery(el.value);
+    el.addEventListener("search", handler);
+    return () => el.removeEventListener("search", handler);
+  }, []);
   const prefetchTimerRef = useRef<number | null>(null);
   // A refresh requested while a sync is already in flight must not vanish:
   // remember it and run it as soon as the current sync finishes.
@@ -1879,9 +1891,13 @@ function App() {
             <div className="search-box">
               <SearchIcon />
               <input
+                ref={searchInputRef}
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setSearchQuery("");
+                }}
                 placeholder="Search mail"
                 aria-label="Search mail"
               />
