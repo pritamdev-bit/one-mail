@@ -1616,9 +1616,66 @@ button:disabled {
   }
 }
 
+/* ---------- UI zoom (Ctrl/Cmd + +/-/0, Ctrl/Cmd + wheel) ---------- */
+
+.zoom-hud {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 110;
+  padding: 7px 12px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  box-shadow: var(--shadow-toast);
+  color: var(--text);
+  font-size: 0.9333rem;
+  font-weight: 600;
+  pointer-events: none;
+  animation: zoom-hud-in 0.16s ease-out;
+}
+
+@keyframes zoom-hud-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.settings-section .setting-row.zoom-row {
+  align-items: center;
+}
+
+.zoom-control {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.zoom-control .zoom-step {
+  min-width: 28px;
+  padding: 3px 8px;
+  font-size: 0.9333rem;
+  line-height: 1.2;
+}
+
+.zoom-value {
+  min-width: 44px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .toast,
-  .toast.leaving {
+  .toast.leaving,
+  .zoom-hud {
     animation: none;
   }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   isPermissionGranted,
   requestPermission,
@@ -562,6 +563,29 @@ function senderLabel(m: UnifiedMessage): string {
 
 // --- App ----------------------------------------------------------------------
 
+// Whole-app zoom: browser-style Ctrl/Cmd shortcuts plus a Settings stepper.
+// The OS text-scale hook below grows type only; this scales layout too, which
+// is what users on small high-DPI laptops usually mean by "make it bigger".
+const ZOOM_KEY = "one-mail-zoom";
+const ZOOM_MIN = 50;
+const ZOOM_MAX = 200;
+const ZOOM_STEP = 10;
+
+function loadZoomPercent(): number {
+  try {
+    const raw = localStorage.getItem(ZOOM_KEY);
+    if (raw !== null) {
+      const stored = Number(raw);
+      if (Number.isFinite(stored)) {
+        return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(stored)));
+      }
+    }
+  } catch {
+    // localStorage can be unavailable; fall through to the default.
+  }
+  return 100;
+}
+
 function App() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
@@ -580,6 +604,12 @@ function App() {
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
+  // Whole-webview zoom (keyboard/wheel + Settings → Appearance). Kept in a
+  // ref too so repeated shortcuts always step from the latest value.
+  const [zoomPercent, setZoomPercent] = useState(loadZoomPercent);
+  const zoomPercentRef = useRef(zoomPercent);
+  const [zoomNotice, setZoomNotice] = useState<number | null>(null);
+  const zoomNoticeTimerRef = useRef<number | null>(null);
   // Auto-updater state (Settings → Updates). The update handle from
   // check() is kept in a ref: it holds the download/install methods.
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({
@@ -621,6 +651,103 @@ function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 320);
   }, []);
+
+  const announceZoom = useCallback((percent: number) => {
+    setZoomNotice(percent);
+    if (zoomNoticeTimerRef.current !== null) {
+      window.clearTimeout(zoomNoticeTimerRef.current);
+    }
+    zoomNoticeTimerRef.current = window.setTimeout(() => {
+      zoomNoticeTimerRef.current = null;
+      setZoomNotice(null);
+    }, 1200);
+  }, []);
+
+  const applyZoom = useCallback(
+    (percent: number, announce = true) => {
+      const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(percent)));
+      zoomPercentRef.current = next;
+      setZoomPercent(next);
+      try {
+        localStorage.setItem(ZOOM_KEY, String(next));
+      } catch {
+        // Persistence is a nicety; ignore failures.
+      }
+      void getCurrentWebview()
+        .setZoom(next / 100)
+        .catch((e) => console.error("applying webview zoom:", e));
+      if (announce) announceZoom(next);
+    },
+    [announceZoom],
+  );
+
+  const changeZoom = useCallback(
+    (delta: number) => {
+      applyZoom(zoomPercentRef.current + delta);
+    },
+    [applyZoom],
+  );
+
+  const resetZoom = useCallback(() => applyZoom(100), [applyZoom]);
+
+  // Restore the saved level once the webview exists, and clear the badge
+  // timer on unmount.
+  useEffect(() => {
+    void getCurrentWebview()
+      .setZoom(zoomPercentRef.current / 100)
+      .catch((e) => console.error("restoring webview zoom:", e));
+    return () => {
+      if (zoomNoticeTimerRef.current !== null) {
+        window.clearTimeout(zoomNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Ctrl/Cmd + plus/minus/zero. Check both key and code so the main-row and
+  // numpad keys work on Windows, macOS, and Linux.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (
+        event.key === "+" ||
+        event.key === "=" ||
+        event.code === "NumpadAdd"
+      ) {
+        event.preventDefault();
+        changeZoom(ZOOM_STEP);
+      } else if (
+        event.key === "-" ||
+        event.key === "_" ||
+        event.code === "NumpadSubtract"
+      ) {
+        event.preventDefault();
+        changeZoom(-ZOOM_STEP);
+      } else if (event.key === "0" || event.code === "Numpad0") {
+        event.preventDefault();
+        resetZoom();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [changeZoom, resetZoom]);
+
+  // Ctrl/Cmd + wheel is the other browser convention. Throttle so a
+  // trackpad's stream of wheel events steps once per gesture.
+  useEffect(() => {
+    let lastStep = 0;
+    const onWheel = (event: WheelEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      event.preventDefault();
+      if (event.deltaY === 0) return;
+      const now = performance.now();
+      if (now - lastStep < 120) return;
+      lastStep = now;
+      changeZoom(event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP);
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => window.removeEventListener("wheel", onWheel);
+  }, [changeZoom]);
+
   const [loading, setLoading] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [oauthSignedIn, setOauthSignedIn] = useState(false);
@@ -2096,6 +2223,36 @@ function App() {
                     </label>
                   ))}
                 </div>
+                <div className="setting-row static zoom-row">
+                  <span>
+                    Zoom
+                    <small>
+                      Ctrl + + / Ctrl + - or Ctrl + mouse wheel scales the
+                      whole app. Ctrl + 0 resets to 100%.
+                    </small>
+                  </span>
+                  <div className="zoom-control">
+                    <button
+                      type="button"
+                      className="btn zoom-step"
+                      onClick={() => changeZoom(-ZOOM_STEP)}
+                      disabled={zoomPercent <= ZOOM_MIN}
+                      aria-label="Zoom out"
+                    >
+                      −
+                    </button>
+                    <span className="zoom-value">{zoomPercent}%</span>
+                    <button
+                      type="button"
+                      className="btn zoom-step"
+                      onClick={() => changeZoom(ZOOM_STEP)}
+                      disabled={zoomPercent >= ZOOM_MAX}
+                      aria-label="Zoom in"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
               </section>
 
               <section className="settings-section">
@@ -2597,6 +2754,12 @@ function App() {
           </div>
         ))}
       </div>
+
+      {zoomNotice !== null && (
+        <div className="zoom-hud" role="status">
+          Zoom {zoomNotice}%
+        </div>
+      )}
     </main>
   );
 }
