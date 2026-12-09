@@ -3853,7 +3853,7 @@ async fn notify_new_mail(
     let notification = if fetched == 1 {
         match &newest {
             Some((mid, _uid, sender, subject)) => notification
-                .title(format!("New mail — {sender}"))
+                .title(format!("New mail from {sender}"))
                 .body(subject.clone())
                 .extra("messageId", *mid),
             None => notification.title("New mail").body("1 new message"),
@@ -3862,7 +3862,7 @@ async fn notify_new_mail(
         match &newest {
             Some((mid, _uid, sender, subject)) => notification
                 .title(format!("{fetched} new messages"))
-                .body(format!("Latest: {sender} — {subject}"))
+                .body(format!("Latest from {sender}: {subject}"))
                 .extra("messageId", *mid),
             None => notification
                 .title(format!("{fetched} new messages"))
@@ -5177,8 +5177,24 @@ fn ensure_notification_identity() {
                 );
             };
             set_sz("DisplayName", "One Mail");
-            if let Ok(exe) = std::env::current_exe() {
-                set_sz("IconUri", &exe.to_string_lossy());
+            // Toast icons are read from IconUri, which must be an image
+            // file (pointing it at the exe shows no icon, unlike the
+            // shortcut). Use the dedicated high-contrast 16 px variant:
+            // the normal app icon's dark tile vanishes against a dark
+            // toast, leaving only a tiny bow-tie visible.
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                let dir = std::path::Path::new(&appdata).join("com.local.onemail");
+                let icon_path = dir.join("toast-icon.png");
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let bytes = include_bytes!("../assets/toast-icon.png");
+                    let stale = std::fs::read(&icon_path)
+                        .map(|existing| existing != bytes)
+                        .unwrap_or(true);
+                    if stale {
+                        let _ = std::fs::write(&icon_path, bytes);
+                    }
+                    set_sz("IconUri", &icon_path.to_string_lossy());
+                }
             }
             set_sz("IconBackgroundColor", "0");
             let _ = RegCloseKey(hk);
