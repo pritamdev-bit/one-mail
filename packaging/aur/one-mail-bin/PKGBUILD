@@ -1,0 +1,33 @@
+# Maintainer: <your name> <your email>
+#
+# Arch Linux package for One Mail, installed from the official GitHub
+# release .deb (the same Tauri build used for other distros).
+#
+# Before publishing to the AUR:
+#   - bump pkgver to the release version,
+#   - check the .deb asset name on the GitHub release page,
+#   - generate .SRCINFO on an Arch machine: makepkg --printsrcinfo > .SRCINFO
+#   - push to ssh://aur@aur.archlinux.org/one-mail-bin.git
+# See ../README.md for the full flow.
+
+pkgname=one-mail-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Multi-account desktop email client with a unified inbox (Gmail, Zoho, iCloud, Outlook, Yahoo)"
+arch=('x86_64')
+url="https://github.com/pritamdev-bit/one-mail"
+license=('custom')
+provides=('one-mail')
+conflicts=('one-mail')
+depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'gtk3')
+
+source_x86_64=("one-mail_${pkgver}_amd64.deb::https://github.com/pritamdev-bit/one-mail/releases/download/v${pkgver}/One%20Mail_${pkgver}_amd64.deb")
+sha256sums_x86_64=('SKIP')
+
+package() {
+  mkdir -p "$pkgdir"
+  # Extract the data payload of the .deb and lay it out as an Arch package.
+  bsdtar -xf "$srcdir/one-mail_${pkgver}_amd64.deb" -C "$pkgdir" data.tar.*
+  bsdtar -xf "$pkgdir"/data.tar.* -C "$pkgdir"
+  rm "$pkgdir"/data.tar.*
+}

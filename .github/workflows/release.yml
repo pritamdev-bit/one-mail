@@ -32,12 +32,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # tauri.conf.json targets NSIS (Windows-only), so each job passes
+          # its platform's bundles explicitly.
           - platform: windows-latest
             args: ""
           - platform: macos-latest
-            args: --target universal-apple-darwin
+            args: --target universal-apple-darwin --bundles app,dmg
           - platform: ubuntu-22.04
-            args: ""
+            args: --bundles deb,rpm,appimage
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -94,3 +96,26 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      # Arch Linux: Tauri has no pacman target. Ship a portable tarball
+      # (the AppImage keeps its executable bit inside the archive) and a
+      # PKGBUILD under packaging/aur for the AUR. The other Linux formats
+      # already cover Arch users who prefer those.
+      - name: Package the AppImage as a tarball
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          cd src-tauri/target/release/bundle/appimage
+          tar czf "one-mail_${VERSION}_amd64.AppImage.tar.gz" *.AppImage
+
+      - name: Upload the tarball to the draft release
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          gh release upload "v${VERSION}" \
+            "src-tauri/target/release/bundle/appimage/one-mail_${VERSION}_amd64.AppImage.tar.gz" \
+            --clobber

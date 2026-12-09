@@ -1,0 +1,40 @@
+# Arch Linux packaging
+
+Tauri has no native pacman target, so Arch users get One Mail through the
+AUR. Everything here is optional: the release also ships a `.deb`, `.rpm`,
+an AppImage and `one-mail_<version>_amd64.AppImage.tar.gz` (the AppImage
+inside a tarball, which preserves its executable bit).
+
+## The AUR package (`one-mail-bin`)
+
+`one-mail-bin/PKGBUILD` installs the official release `.deb` payload
+(binary, desktop entry, icons) as a proper Arch package.
+
+Publishing requires an [AUR account](https://aur.archlinux.org) with an SSH
+key registered. On an Arch machine:
+
+```sh
+# 1. Update pkgver in the PKGBUILD to the release version, then:
+makepkg --printsrcinfo > .SRCINFO   # AUR requires this file
+makepkg -si                        # local test install
+
+# 2. Publish (first time: clone the empty repo)
+git clone ssh://aur@aur.archlinux.org/one-mail-bin.git
+cp PKGBUILD .SRCINFO one-mail-bin/
+cd one-mail-bin && git add . && git commit -m "one-mail-bin 1.0.0" && git push
+```
+
+For later releases just bump `pkgver`/`pkgrel`, regenerate `.SRCINFO`,
+commit and push.
+
+## Notes
+
+- The `.deb` asset is named `One Mail_<version>_amd64.deb` (a space, encoded
+  as `%20` in the PKGBUILD URL). Verify the exact name on the GitHub release
+  page before publishing.
+- The in-app auto-updater only supports AppImage installs. For a pacman/AUR
+  install it will surface an error instead of updating, so AUR users update
+  with their AUR helper once `pkgver` is bumped (keep the PKGBUILD current).
+- The `-bin` package deliberately avoids building from source: OAuth client
+  credentials are embedded at build time and are not public, so a
+  source-built binary would have broken Gmail sign-in.
