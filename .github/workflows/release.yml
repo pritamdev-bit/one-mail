@@ -36,7 +36,11 @@ jobs:
           # its platform's bundles explicitly.
           - platform: windows-latest
             args: ""
-          - platform: macos-latest
+          # Pin the Intel image: macos-latest is arm64, and GitHub's arm64
+          # macOS pool sometimes cancels queued jobs after 15 minutes with
+          # no runner assigned. The Intel image still cross-builds the
+          # universal (x86_64 + arm64) bundle.
+          - platform: macos-15-intel
             args: --target universal-apple-darwin --bundles app,dmg
           - platform: ubuntu-22.04
             args: --bundles deb,rpm,appimage
@@ -51,7 +55,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.platform == 'macos-15-intel' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: swatinem/rust-cache@v2
         with:
