@@ -30,7 +30,7 @@ makepkg -si                        # local test install
 # 2. Publish (first time: clone the empty repo)
 git clone ssh://aur@aur.archlinux.org/one-mail-bin.git
 cp PKGBUILD .SRCINFO one-mail-bin/
-cd one-mail-bin && git add . && git commit -m "one-mail-bin 1.0.0" && git push
+cd one-mail-bin && git add . && git commit -m "one-mail-bin <version>" && git push
 ```
 
 For later releases just bump `pkgver`/`pkgrel`, regenerate `.SRCINFO`,
@@ -38,12 +38,13 @@ commit and push.
 
 ## Notes
 
-- The `.deb` asset is named `One Mail_<version>_amd64.deb` (a space, encoded
-  as `%20` in the PKGBUILD URL). Verify the exact name on the GitHub release
+- The `.deb` asset is named `One.Mail_<version>_amd64.deb` (dots, as Tauri
+  normalizes the product name). Verify the exact name on the GitHub release
   page before publishing.
-- The in-app auto-updater only supports AppImage installs. For a pacman/AUR
-  install it will surface an error instead of updating, so AUR users update
-  with their AUR helper once `pkgver` is bumped (keep the PKGBUILD current).
+- The in-app auto-updater only supports AppImage installs. For pacman/AUR,
+  deb, and rpm installs it shows a package-manager notice instead of
+  updating, so AUR users update with their AUR helper once `pkgver` is
+  bumped (keep the PKGBUILD current).
 - The `-bin` package deliberately avoids building from source: OAuth client
   credentials are embedded at build time and are not public, so a
   source-built binary would have broken Gmail sign-in.
