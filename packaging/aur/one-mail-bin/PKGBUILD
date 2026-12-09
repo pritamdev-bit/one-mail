@@ -11,7 +11,7 @@
 # See ../README.md for the full flow.
 
 pkgname=one-mail-bin
-pkgver=1.0.0
+pkgver=1.0.5
 pkgrel=1
 pkgdesc="Multi-account desktop email client with a unified inbox (Gmail, Zoho, iCloud, Outlook, Yahoo)"
 arch=('x86_64')
@@ -20,8 +20,9 @@ license=('custom')
 provides=('one-mail')
 conflicts=('one-mail')
 depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'gtk3')
+options=('!strip' '!debug')
 
-source_x86_64=("one-mail_${pkgver}_amd64.deb::https://github.com/pritamdev-bit/one-mail/releases/download/v${pkgver}/One%20Mail_${pkgver}_amd64.deb")
+source_x86_64=("one-mail_${pkgver}_amd64.deb::https://github.com/pritamdev-bit/one-mail/releases/download/v${pkgver}/One.Mail_${pkgver}_amd64.deb")
 sha256sums_x86_64=('SKIP')
 
 package() {

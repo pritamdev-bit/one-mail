@@ -5184,14 +5184,29 @@ fn ensure_notification_identity() {
             // toast, leaving only a tiny bow-tie visible.
             if let Some(appdata) = std::env::var_os("APPDATA") {
                 let dir = std::path::Path::new(&appdata).join("com.local.onemail");
-                let icon_path = dir.join("toast-icon.png");
                 if std::fs::create_dir_all(&dir).is_ok() {
                     let bytes = include_bytes!("../assets/toast-icon.png");
+                    // Windows caches the toast icon per AUMID + file path, so
+                    // rewriting the same filename after an artwork change
+                    // keeps showing the old image until Explorer restarts.
+                    // A content hash in the filename makes every new icon a
+                    // new cache entry, picked up by the first notification.
+                    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                    for &byte in bytes.iter() {
+                        hash ^= u64::from(byte);
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    let icon_path = dir.join(format!("toast-icon-{hash:016x}.png"));
                     let stale = std::fs::read(&icon_path)
                         .map(|existing| existing != bytes)
                         .unwrap_or(true);
                     if stale {
                         let _ = std::fs::write(&icon_path, bytes);
+                    }
+                    // Drop the unversioned file written by 1.0.4 and older.
+                    let legacy = dir.join("toast-icon.png");
+                    if legacy != icon_path {
+                        let _ = std::fs::remove_file(&legacy);
                     }
                     set_sz("IconUri", &icon_path.to_string_lossy());
                 }
@@ -5275,8 +5290,44 @@ fn ensure_notification_identity() {
     }
 }
 
+/// WebKitGTK's DMA-BUF renderer aborts on native Wayland with the NVIDIA
+/// driver ("Gdk-Message: Error 71 (Protocol error) dispatching to Wayland
+/// display", WebKit bug 280210): it requests explicit-sync buffers without
+/// an acquire point, so strict compositors close the connection before the
+/// first frame. Falling back to shared-memory buffers fixes startup. Only
+/// applied for NVIDIA on Wayland; an explicit `WEBKIT_DISABLE_DMABUF_RENDERER`
+/// value (including `0`) always wins so users can opt back in.
+#[cfg(target_os = "linux")]
+fn apply_linux_webview_workaround() {
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some() {
+        return;
+    }
+    // X11/XWayland does not use the Wayland explicit-sync path.
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    if std::env::var("GDK_BACKEND").is_ok_and(|backend| backend == "x11") {
+        return;
+    }
+    // Loaded by the proprietary and open NVIDIA kernel modules; nouveau
+    // uses a different module and does not hit this bug.
+    if !std::path::Path::new("/sys/module/nvidia").exists() {
+        return;
+    }
+    // SAFETY: called at the top of `run`, before Tauri or GTK starts any
+    // thread that could read the environment concurrently.
+    unsafe {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    eprintln!(
+        "one-mail: NVIDIA Wayland detected; set WEBKIT_DISABLE_DMABUF_RENDERER=1"
+    );
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    apply_linux_webview_workaround();
     #[cfg(windows)]
     disable_power_throttling();
     #[cfg(windows)]

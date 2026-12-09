@@ -50,6 +50,38 @@ It is **unsigned**, so SmartScreen may warn about an unknown publisher
 (SQLite cache) lives in `%APPDATA%\com.local.onemail\`; account secrets stay
 in the Windows Credential Manager. Uninstall via Settings → Apps.
 
+### Linux: immediate exit on Wayland with NVIDIA
+
+If the app prints
+
+```text
+Gdk-Message: ... Error 71 (Protocol error) dispatching to Wayland display.
+```
+
+and exits before showing a window, this is a WebKitGTK explicit-sync bug with
+the NVIDIA driver ([WebKit #280210](https://bugs.webkit.org/show_bug.cgi?id=280210)),
+not a One Mail crash. From **v1.0.5** onward One Mail detects native Wayland +
+the NVIDIA kernel module at startup and sets `WEBKIT_DISABLE_DMABUF_RENDERER=1`
+automatically.
+
+For older builds, or if another GPU/compositor is affected, launch with:
+
+```sh
+WEBKIT_DISABLE_DMABUF_RENDERER=1 one-mail
+```
+
+For the AppImage:
+
+```sh
+WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.5_amd64.AppImage
+```
+
+To make it permanent for menu launches, add
+`WEBKIT_DISABLE_DMABUF_RENDERER=1` to `~/.config/environment.d/one-mail.conf`
+and sign out and back in, or prefix the desktop file's `Exec=` line with `env`.
+The `libayatana-appindicator is deprecated` warning is harmless: it is a tray
+library notice, not the cause of the exit.
+
 Other useful commands:
 
 ```sh
