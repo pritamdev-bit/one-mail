@@ -586,6 +586,9 @@ function App() {
     kind: "idle",
     message: "",
   });
+  const [updateMode, setUpdateMode] = useState<"self" | "package-manager">(
+    "self",
+  );
   const pendingUpdateRef = useRef<Update | null>(null);
   const [fetchErrors, setFetchErrors] = useState<AccountFetchError[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -1066,6 +1069,11 @@ function App() {
       .catch(() => {});
     void invoke<string>("get_app_version")
       .then((v) => setAppVersion(v))
+      .catch(() => {});
+    // Linux deb/rpm/pacman installs are updated by the package manager;
+    // only the AppImage (and Windows/macOS bundles) can self-update.
+    void invoke<string>("get_update_mode")
+      .then((m) => setUpdateMode(m === "package-manager" ? "package-manager" : "self"))
       .catch(() => {});
   }, []);
 
@@ -2096,44 +2104,53 @@ function App() {
                   <span>Version</span>
                   <span className="setting-value">{appVersion || "—"}</span>
                 </div>
-                <div className="update-row">
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void checkForUpdates()}
-                    disabled={
-                      updateStatus.kind === "checking" ||
-                      updateStatus.kind === "downloading"
-                    }
-                  >
-                    Check for updates
-                  </button>
-                  {updateStatus.kind === "available" && (
-                    <button
-                      type="button"
-                      className="btn accent-btn"
-                      onClick={() => void installUpdate()}
-                    >
-                      Install update
-                    </button>
-                  )}
-                  {updateStatus.kind === "ready" && (
-                    <button
-                      type="button"
-                      className="btn accent-btn"
-                      onClick={() => void relaunch()}
-                    >
-                      Restart now
-                    </button>
-                  )}
-                </div>
-                {updateStatus.kind !== "idle" && (
-                  <p
-                    className={`update-status update-status-${updateStatus.kind}`}
-                    role="status"
-                  >
-                    {updateStatus.message}
+                {updateMode === "package-manager" ? (
+                  <p className="update-status">
+                    Updates for this install are handled by your package
+                    manager (pacman, apt or dnf) — update One Mail there.
                   </p>
+                ) : (
+                  <>
+                    <div className="update-row">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void checkForUpdates()}
+                        disabled={
+                          updateStatus.kind === "checking" ||
+                          updateStatus.kind === "downloading"
+                        }
+                      >
+                        Check for updates
+                      </button>
+                      {updateStatus.kind === "available" && (
+                        <button
+                          type="button"
+                          className="btn accent-btn"
+                          onClick={() => void installUpdate()}
+                        >
+                          Install update
+                        </button>
+                      )}
+                      {updateStatus.kind === "ready" && (
+                        <button
+                          type="button"
+                          className="btn accent-btn"
+                          onClick={() => void relaunch()}
+                        >
+                          Restart now
+                        </button>
+                      )}
+                    </div>
+                    {updateStatus.kind !== "idle" && (
+                      <p
+                        className={`update-status update-status-${updateStatus.kind}`}
+                        role="status"
+                      >
+                        {updateStatus.message}
+                      </p>
+                    )}
+                  </>
                 )}
               </section>
 

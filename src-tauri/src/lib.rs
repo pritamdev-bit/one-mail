@@ -4314,6 +4314,19 @@ fn get_app_version(app: tauri::AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+/// Whether the in-app updater can install updates for this build.
+/// Windows and macOS bundles update themselves; on Linux only the
+/// AppImage can be replaced in place (deb/rpm/pacman installs belong to the
+/// package manager, which is also why they are not offered a Check button).
+#[tauri::command]
+fn get_update_mode() -> &'static str {
+    if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_none() {
+        "package-manager"
+    } else {
+        "self"
+    }
+}
+
 #[tauri::command]
 fn get_close_to_tray(app: tauri::AppHandle) -> bool {
     use tauri::Manager as _;
@@ -5573,6 +5586,7 @@ pub fn run() {
             set_taskbar_badge,
             get_app_version,
             get_close_to_tray,
+            get_update_mode,
             set_close_to_tray,
             save_attachment,
             send_email
