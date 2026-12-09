@@ -36,12 +36,12 @@ jobs:
           # its platform's bundles explicitly.
           - platform: windows-latest
             args: ""
-          # Pin the Intel image: macos-latest is arm64, and GitHub's arm64
-          # macOS pool sometimes cancels queued jobs after 15 minutes with
-          # no runner assigned. The Intel image still cross-builds the
-          # universal (x86_64 + arm64) bundle.
-          - platform: macos-15-intel
-            args: --target universal-apple-darwin --bundles app,dmg
+          # macOS is temporarily disabled for 1.0.6: GitHub's arm64 pool
+          # cancelled queued jobs without a runner, and the Intel runner
+          # timed out while uploading. Re-enable this entry for the next
+          # release (macos-15-intel cross-builds the universal bundle).
+          # - platform: macos-15-intel
+          #   args: --target universal-apple-darwin --bundles app,dmg
           - platform: ubuntu-22.04
             args: --bundles deb,rpm,appimage
     runs-on: ${{ matrix.platform }}
