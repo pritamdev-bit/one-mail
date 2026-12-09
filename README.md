@@ -1,6 +1,6 @@
 # One Mail
 
-A multi-account desktop email client for **Windows, macOS and Linux** — every account in one unified inbox, with a local cache so it opens instantly and works offline. Built with **Tauri v2 + React + TypeScript** (frontend) and **Rust** (IMAP/SMTP backend, SQLite storage, OS keychain secrets). No Electron.
+A multi-account desktop email client for **Windows and Linux** — every account in one unified inbox, with a local cache so it opens instantly and works offline. Built with **Tauri v2 + React + TypeScript** (frontend) and **Rust** (IMAP/SMTP backend, SQLite storage, OS keychain secrets). No Electron.
 
 See [`plan.md`](plan.md) for the full project plan, design system, and phase roadmap, and [`research/provider-crates-tauri-verification.md`](research/provider-crates-tauri-verification.md) for the primary-source research behind the provider presets and crate choices.
 
@@ -15,7 +15,7 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 | 4 — Read, send, reply | ✅ |
 | 5 — Everyday features (IDLE, folders, search, delete/archive) | ✅ (folder sync + FTS verified live; IDLE/move UI checks pending) |
 | 6 — Outlook.com OAuth2 | 🚧 implemented, UI parked as "Coming soon" pending live Entra verification |
-| 7 — Packaging, signing, auto-update | 🚧 Windows 1.0.0 installer built (unsigned); macOS/Linux + signing pending |
+| 7 — Packaging, signing, auto-update | 🚧 Windows/Linux installers built (unsigned); signing pending |
 | 8 — Themes (finishing touch) | ✅ (Dark default, Monochrome, Light; switcher in Settings → Appearance, persisted) |
 
 ## Features (through Phase 5)
@@ -34,17 +34,17 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 
 ## Getting started
 
-**Prerequisites:** Node.js LTS, Rust (stable, via [rustup](https://www.rust-lang.org/tools/install)), and the Tauri platform prerequisites for your OS — see the [Tauri prerequisites guide](https://v2.tauri.app/start/prerequisites/) (Windows: C++ Build Tools + WebView2; macOS: Xcode; Linux: distro webkit/build packages).
+**Prerequisites:** Node.js LTS, Rust (stable, via [rustup](https://www.rust-lang.org/tools/install)), and the Tauri platform prerequisites for your OS — see the [Tauri prerequisites guide](https://v2.tauri.app/start/prerequisites/) (Windows: C++ Build Tools + WebView2; Linux: distro webkit/build packages).
 
 ```sh
 npm install
 npm run tauri dev
 ```
 
-### Windows installer (v1.0.6)
+### Windows installer (v1.0.7)
 
 `npm run tauri build` produces a per-user NSIS installer at
-`src-tauri/target/release/bundle/nsis/One Mail_1.0.6_x64-setup.exe`.
+`src-tauri/target/release/bundle/nsis/One Mail_1.0.7_x64-setup.exe`.
 It is **unsigned**, so SmartScreen may warn about an unknown publisher
 ("More info → Run anyway") until code signing is set up. Installed data
 (SQLite cache) lives in `%APPDATA%\com.local.onemail\`; account secrets stay
@@ -81,7 +81,7 @@ WEBKIT_DISABLE_DMABUF_RENDERER=1 one-mail
 For the AppImage:
 
 ```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.6_amd64.AppImage
+WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.7_amd64.AppImage
 ```
 
 To make it permanent for menu launches, add
@@ -107,11 +107,10 @@ $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = Get-Content "$env:USERPROFILE\.tauri\o
 npm run tauri build
 ```
 
-Cross-platform releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
-on a version tag (`git tag v1.0.1 && git push origin v1.0.1`). The updater in
+Windows and Linux releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
+on a version tag (`git tag v1.0.7 && git push origin v1.0.7`). The updater in
 Settings checks the latest GitHub release; Linux `.deb`/`.rpm` installs are
-updated through the package manager, and an unsigned macOS build cannot
-auto-update.
+updated through the package manager. macOS is not built.
 
 ### Gmail (OAuth2) setup
 

@@ -1,9 +1,11 @@
-# Build and publish installers for all platforms on a version tag.
+# Build and publish Windows and Linux installers on a version tag.
 #
-# Push a tag (e.g. `git tag v1.0.4 && git push origin v1.0.4`) or run this
+# Push a tag (e.g. `git tag v1.0.7 && git push origin v1.0.7`) or run this
 # workflow manually. tauri-action creates a DRAFT GitHub release with the
 # installers and updater artifacts (`.sig` + `latest.json`); the final
 # `publish` job flips it live only after every platform asset is attached.
+#
+# macOS is intentionally not built. The project ships Windows and Linux only.
 #
 # Required repository secrets (Settings → Secrets and variables → Actions):
 #   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET   (embedded at build time by build.rs)
@@ -13,8 +15,6 @@
 #
 # Optional code-signing secrets (not configured yet):
 #   Windows: WINDOWS_CERTIFICATE / WINDOWS_CERTIFICATE_PASSWORD (Azure Trusted Signing or a cert)
-#   macOS:   APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY
-#            / APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID (notarization)
 
 name: release
 
@@ -30,18 +30,16 @@ jobs:
   build:
     strategy:
       fail-fast: false
+      # Serialize the matrix: Windows and Linux both update the shared
+      # latest.json asset, and concurrent uploads can race (one job deletes
+      # an asset the other just replaced). One at a time is slower but safe.
+      max-parallel: 1
       matrix:
         include:
           # tauri.conf.json targets NSIS (Windows-only), so each job passes
           # its platform's bundles explicitly.
           - platform: windows-latest
             args: ""
-          # macOS is temporarily disabled for 1.0.6: GitHub's arm64 pool
-          # cancelled queued jobs without a runner, and the Intel runner
-          # timed out while uploading. Re-enable this entry for the next
-          # release (macos-15-intel cross-builds the universal bundle).
-          # - platform: macos-15-intel
-          #   args: --target universal-apple-darwin --bundles app,dmg
           - platform: ubuntu-22.04
             args: --bundles deb,rpm,appimage
     runs-on: ${{ matrix.platform }}
@@ -54,8 +52,6 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-15-intel' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -86,17 +82,10 @@ jobs:
           OUTLOOK_CLIENT_SECRET: ${{ secrets.OUTLOOK_CLIENT_SECRET }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Uncomment once code-signing certificates are available:
-          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          # APPLE_ID: ${{ secrets.APPLE_ID }}
-          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: v__VERSION__
           releaseName: "One Mail v__VERSION__"
-          releaseBody: "See the assets below to install or update One Mail."
+          releaseBody: "Windows and Linux builds. See the assets below to install or update One Mail. macOS is not currently built."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
