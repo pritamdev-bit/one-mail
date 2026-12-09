@@ -11,6 +11,8 @@ import {
   isEnabled as autostartIsEnabled,
 } from "@tauri-apps/plugin-autostart";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { marked } from "marked";
 import { THEMES, applyTheme, loadTheme, type ThemeId } from "./theme";
 import "./App.css";
@@ -26,6 +28,20 @@ interface Account {
   imapPort: number;
   authType: string; // "password" | "oauth2"
   color: string;
+}
+
+type UpdateStatusKind =
+  | "idle"
+  | "checking"
+  | "none"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "error";
+
+interface UpdateStatus {
+  kind: UpdateStatusKind;
+  message: string;
 }
 
 interface PresetVariant {
@@ -564,6 +580,13 @@ function App() {
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
+  // Auto-updater state (Settings → Updates). The update handle from
+  // check() is kept in a ref: it holds the download/install methods.
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({
+    kind: "idle",
+    message: "",
+  });
+  const pendingUpdateRef = useRef<Update | null>(null);
   const [fetchErrors, setFetchErrors] = useState<AccountFetchError[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -1068,6 +1091,70 @@ function App() {
       setError(String(e));
     }
   }, [closeToTray]);
+
+  // Auto-update: check the signed manifest endpoint, then download and
+  // install on request with a progress readout. The updater itself is
+  // configured in tauri.conf.json (plugin "updater").
+  const checkForUpdates = useCallback(async () => {
+    setUpdateStatus({ kind: "checking", message: "Checking for updates…" });
+    try {
+      const update = await check();
+      if (!update) {
+        setUpdateStatus({ kind: "none", message: "You're up to date." });
+        return;
+      }
+      pendingUpdateRef.current = update;
+      setUpdateStatus({
+        kind: "available",
+        message: `Version ${update.version} is available (you have ${update.currentVersion}).`,
+      });
+    } catch (e) {
+      setUpdateStatus({
+        kind: "error",
+        message: `Could not check for updates: ${String(e)}`,
+      });
+    }
+  }, []);
+
+  const installUpdate = useCallback(async () => {
+    const update = pendingUpdateRef.current;
+    if (!update) return;
+    setUpdateStatus({ kind: "downloading", message: "Downloading update…" });
+    let total = 0;
+    let received = 0;
+    try {
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+        } else if (event.event === "Progress") {
+          received += event.data.chunkLength;
+          const pct =
+            total > 0 ? Math.round((received / total) * 100) : null;
+          setUpdateStatus({
+            kind: "downloading",
+            message:
+              pct === null
+                ? "Downloading update…"
+                : `Downloading update… ${pct}%`,
+          });
+        } else if (event.event === "Finished") {
+          setUpdateStatus({
+            kind: "ready",
+            message: "Update installed. Restart to finish.",
+          });
+        }
+      });
+      setUpdateStatus({
+        kind: "ready",
+        message: "Update installed. Restart to finish.",
+      });
+    } catch (e) {
+      setUpdateStatus({
+        kind: "error",
+        message: `Update failed: ${String(e)}`,
+      });
+    }
+  }, []);
 
   // Opening the Add form (or switching provider inside it) scrolls the
   // whole form into view — no hunting below the fold for the sign-in button.
@@ -2004,10 +2091,59 @@ function App() {
               </section>
 
               <section className="settings-section">
-                <h3>About</h3>
+                <h3>Updates</h3>
                 <div className="setting-row static">
                   <span>Version</span>
                   <span className="setting-value">{appVersion || "—"}</span>
+                </div>
+                <div className="update-row">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void checkForUpdates()}
+                    disabled={
+                      updateStatus.kind === "checking" ||
+                      updateStatus.kind === "downloading"
+                    }
+                  >
+                    Check for updates
+                  </button>
+                  {updateStatus.kind === "available" && (
+                    <button
+                      type="button"
+                      className="btn accent-btn"
+                      onClick={() => void installUpdate()}
+                    >
+                      Install update
+                    </button>
+                  )}
+                  {updateStatus.kind === "ready" && (
+                    <button
+                      type="button"
+                      className="btn accent-btn"
+                      onClick={() => void relaunch()}
+                    >
+                      Restart now
+                    </button>
+                  )}
+                </div>
+                {updateStatus.kind !== "idle" && (
+                  <p
+                    className={`update-status update-status-${updateStatus.kind}`}
+                    role="status"
+                  >
+                    {updateStatus.message}
+                  </p>
+                )}
+              </section>
+
+              <section className="settings-section">
+                <h3>About</h3>
+                <div className="setting-row static">
+                  <span>One Mail</span>
+                  <span className="setting-value">
+                    Multi-account email client
+                  </span>
                 </div>
               </section>
             </section>

@@ -668,6 +668,29 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+/* Phase 7: auto-update controls (Settings → Updates) */
+.update-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.update-status {
+  margin: 10px 0 0;
+  font-size: 0.8667rem;
+  color: var(--muted);
+}
+
+.update-status-error {
+  color: var(--accent-text);
+}
+
+.update-status-ready {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
 .setting-row {
   display: flex;
   align-items: center;

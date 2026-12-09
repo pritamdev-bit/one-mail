@@ -23,9 +23,18 @@
       "csp": "default-src 'self' data: blob: https: http:; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data: https:; img-src 'self' data: blob: https: http:; connect-src 'self' ipc: http://ipc.localhost https:; frame-src 'self' data: blob:"
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/pritamdev-bit/one-mail/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc4QzEzNzQ3MzRCQjdCMkIKUldRcmU3czBSemZCZUo1bm9IN1JIaVVVMzFFZmpacFF4ZTJzeUlySTNMcG1mUXFsMUc1clhrRkQK"
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
     "publisher": "One Mail",
     "category": "Productivity",
     "shortDescription": "One Mail — a multi-account email client for Gmail, Zoho, Yahoo, iCloud and Outlook, with a unified inbox in a local cache.",

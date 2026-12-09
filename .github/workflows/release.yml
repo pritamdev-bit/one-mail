@@ -1,0 +1,96 @@
+# Build and publish installers for all platforms on a version tag.
+#
+# Push a tag (e.g. `git tag v1.0.1 && git push origin v1.0.1`) or run this
+# workflow manually. tauri-action creates a DRAFT GitHub release with the
+# installers, updater artifacts (`.sig` + `latest.json`) and then you
+# publish it from the Releases page.
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET   (embedded at build time by build.rs)
+#   OUTLOOK_CLIENT_ID / OUTLOOK_CLIENT_SECRET (only needed once Outlook is live)
+#   TAURI_SIGNING_PRIVATE_KEY                 (contents of ~/.tauri/one-mail-updater.key)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD        (see ~/.tauri/one-mail-updater-password.txt)
+#
+# Optional code-signing secrets (not configured yet):
+#   Windows: WINDOWS_CERTIFICATE / WINDOWS_CERTIFICATE_PASSWORD (Azure Trusted Signing or a cert)
+#   macOS:   APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY
+#            / APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID (notarization)
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ""
+          - platform: macos-latest
+            args: --target universal-apple-darwin
+          - platform: ubuntu-22.04
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev \
+            build-essential \
+            curl wget file
+
+      - run: npm ci
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          OUTLOOK_CLIENT_ID: ${{ secrets.OUTLOOK_CLIENT_ID }}
+          OUTLOOK_CLIENT_SECRET: ${{ secrets.OUTLOOK_CLIENT_SECRET }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Uncomment once code-signing certificates are available:
+          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_ID: ${{ secrets.APPLE_ID }}
+          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "One Mail v__VERSION__"
+          releaseBody: "See the assets below to install or update One Mail."
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

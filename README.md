@@ -58,6 +58,21 @@ npx tsc --noEmit      # frontend typecheck
 cd src-tauri && cargo test   # Rust unit tests (SQLite cache, FTS5, snippets, inline images)
 ```
 
+Release builds also produce the **auto-updater artifacts** (`.sig` + updater
+metadata), so the signing key must be in the environment when bundling:
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content "$env:USERPROFILE\.tauri\one-mail-updater.key" -Raw
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = Get-Content "$env:USERPROFILE\.tauri\one-mail-updater-password.txt" -Raw
+npm run tauri build
+```
+
+Cross-platform releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
+on a version tag (`git tag v1.0.1 && git push origin v1.0.1`). The updater in
+Settings checks the latest GitHub release; Linux `.deb`/`.rpm` installs are
+updated through the package manager, and an unsigned macOS build cannot
+auto-update.
+
 ### Gmail (OAuth2) setup
 
 Gmail accounts use Google sign-in — there are no Gmail app passwords. One-time setup (~10 min, details in [`dev-config.example.toml`](dev-config.example.toml)):
