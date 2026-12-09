@@ -119,3 +119,86 @@ jobs:
           gh release upload "v${VERSION}" \
             "src-tauri/target/release/bundle/appimage/one-mail_${VERSION}_amd64.AppImage.tar.gz" \
             --clobber
+
+      - name: Share Linux bundles with the Arch job
+        if: matrix.platform == 'ubuntu-22.04'
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-bundles
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+
+  # Real pacman package (Tauri has no pacman target): build the .deb payload
+  # into a .pkg.tar.zst inside an Arch container and attach it to the release.
+  arch:
+    name: Build Arch package
+    needs: [build]
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --user root
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: linux-bundles
+          path: artifacts
+
+      - name: Build pacman package
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed base-devel sudo github-cli
+          DEB=$(find artifacts -name '*.deb' | head -n1)
+          test -n "$DEB"
+          VERSION=$(basename "$DEB" | sed -E 's/^.*_([0-9]+\.[0-9]+\.[0-9]+)_amd64\.deb$/\1/')
+          test -n "$VERSION"
+          useradd -m builder
+          mkdir -p build out
+          cp "$DEB" build/one-mail.deb
+          DEB_SHA=$(sha256sum build/one-mail.deb | cut -d' ' -f1)
+          cat > build/PKGBUILD <<EOF
+          pkgname=one-mail-bin
+          pkgver=$VERSION
+          pkgrel=1
+          pkgdesc="Multi-account desktop email client with a unified inbox"
+          arch=('x86_64')
+          url="https://github.com/pritamdev-bit/one-mail"
+          license=('custom')
+          provides=('one-mail')
+          conflicts=('one-mail')
+          depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'gtk3')
+          source=("one-mail.deb")
+          sha256sums=('$DEB_SHA')
+          package() {
+            mkdir -p "\$pkgdir"
+            bsdtar -xf "\$srcdir/one-mail.deb" -C "\$pkgdir" data.tar.*
+            bsdtar -xf "\$pkgdir"/data.tar.* -C "\$pkgdir"
+            rm "\$pkgdir"/data.tar.*
+          }
+          EOF
+          chown -R builder:builder build
+          su - builder -c "cd $(pwd)/build && makepkg -d --noconfirm"
+          cp build/*.pkg.tar.zst out/
+          ls -lh out
+
+      - name: Upload package to the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PKG=$(find out -name '*.pkg.tar.zst' | head -n1)
+          VERSION=$(basename "$PKG" | sed -E 's/^one-mail-bin-([0-9]+\.[0-9]+\.[0-9]+)-[0-9]+-x86_64\.pkg\.tar\.zst$/\1/')
+          gh release upload "v$VERSION" "$PKG" --clobber
+
+      - name: Keep the package as a workflow artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: one-mail-arch-pkg
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error

@@ -1,9 +1,18 @@
 # Arch Linux packaging
 
 Tauri has no native pacman target, so Arch users get One Mail through the
-AUR. Everything here is optional: the release also ships a `.deb`, `.rpm`,
-an AppImage and `one-mail_<version>_amd64.AppImage.tar.gz` (the AppImage
-inside a tarball, which preserves its executable bit).
+AUR or the prebuilt pacman package attached to each GitHub release. The
+release also ships a `.deb`, `.rpm`, an AppImage and
+`one-mail_<version>_amd64.AppImage.tar.gz` (the AppImage inside a tarball,
+which preserves its executable bit).
+
+The release workflow builds `one-mail-bin-<version>-1-x86_64.pkg.tar.zst`
+in an Arch container and attaches it to the release, so installing without
+the AUR is just:
+
+```sh
+sudo pacman -U one-mail-bin-<version>-1-x86_64.pkg.tar.zst
+```
 
 ## The AUR package (`one-mail-bin`)
 
