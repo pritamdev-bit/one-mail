@@ -2785,27 +2785,45 @@ async fn sync_all_accounts(
         };
 
         // Per-account timeout: a stalled connection must not hang the whole
-        // sync (and the UI's Refresh) forever.
-        let sync_future = async {
-            let mut session = account_imap_session(account, &secret).await?;
-            let folders = sync_folders_with_session(
-                &mut session,
-                account,
-                &last_uids,
-                &cached_uids,
-                &window_uids,
-                None,
-                limit,
-                reconcile,
-            )
-            .await;
-            let _ = session.logout().await;
-            folders
+        // sync (and the UI's Refresh) forever. After sleep or a network
+        // change the first connection can be dead; retry once with a fresh
+        // one before surfacing the error.
+        let mut attempt = 0;
+        let timeout_result = loop {
+            let sync_future = async {
+                let mut session = account_imap_session(account, &secret).await?;
+                let folders = sync_folders_with_session(
+                    &mut session,
+                    account,
+                    &last_uids,
+                    &cached_uids,
+                    &window_uids,
+                    None,
+                    limit,
+                    reconcile,
+                )
+                .await;
+                let _ = session.logout().await;
+                folders
+            };
+            match tokio::time::timeout(Duration::from_secs(45), sync_future).await {
+                Ok(result) => break result,
+                Err(_) if attempt == 0 => {
+                    attempt += 1;
+                    eprintln!(
+                        "[sync] account {} timed out; retrying with a fresh connection",
+                        account.id
+                    );
+                }
+                Err(_) => {
+                    break Err(
+                        "Sync timed out after 45 seconds (connection stalled).".to_string(),
+                    )
+                }
+            }
         };
-        let timeout_result =
-            tokio::time::timeout(Duration::from_secs(45), sync_future).await;
         match timeout_result {
-            Ok(Ok(folder_datas)) => {
+            Ok(folder_datas) => {
                 let fetched_total: usize = count_new_headers(&folder_datas, &cached_uids);
                 let conn = db.conn.lock().map_err(|e| e.to_string())?;
                 let mut inbox_last = last_uids
@@ -2850,15 +2868,10 @@ async fn sync_all_accounts(
                     }),
                 }
             }
-            Ok(Err(e)) => errors.push(AccountFetchError {
+            Err(e) => errors.push(AccountFetchError {
                 account_id: account.id,
                 email: account.email.clone(),
                 message: e,
-            }),
-            Err(_) => errors.push(AccountFetchError {
-                account_id: account.id,
-                email: account.email.clone(),
-                message: "Sync timed out after 45 seconds (connection stalled).".to_string(),
             }),
         }
     }
@@ -2928,82 +2941,95 @@ async fn refresh_all_progressively(
 
         let db_ref = &db;
         let app_ref = &app;
-        let work = async {
-            let mut session = account_imap_session(account, &secret).await?;
-            let mut fetched_total = 0usize;
-            let mut inbox_last = last_uids.get("INBOX").map(|(_, l)| *l).unwrap_or(0);
-            for (logical, candidates) in folder_candidates(&account.provider) {
-                let data = sync_one_folder_with_session(
-                    &mut session,
-                    account,
-                    logical,
-                    &candidates,
-                    &last_uids,
-                    &cached_uids,
-                    &window_uids,
-                    50,
-                    reconcile,
-                )
-                .await?;
-                if let Some(data) = data {
-                    let fetched = count_new_headers(
-                        std::slice::from_ref(&data),
+        let mut attempt = 0;
+        let timeout_result = loop {
+            let work = async {
+                let mut session = account_imap_session(account, &secret).await?;
+                let mut fetched_total = 0usize;
+                let mut inbox_last = last_uids.get("INBOX").map(|(_, l)| *l).unwrap_or(0);
+                for (logical, candidates) in folder_candidates(&account.provider) {
+                    let data = sync_one_folder_with_session(
+                        &mut session,
+                        account,
+                        logical,
+                        &candidates,
+                        &last_uids,
                         &cached_uids,
-                    );
-                    let new_last = {
-                        let conn = db_ref.conn.lock().map_err(|e| e.to_string())?;
-                        apply_sync_to_cache(
-                            &conn,
-                            account,
-                            &data.mailbox_name,
-                            &data.folder,
-                            data.uid_validity,
-                            data.exists,
-                            &data.headers,
-                            data.flagged_uids.as_ref(),
-                            data.server_uids.as_ref(),
-                        )?
-                        .1
-                    };
-                    if data.folder == "inbox" {
-                        inbox_last = new_last;
+                        &window_uids,
+                        50,
+                        reconcile,
+                    )
+                    .await?;
+                    if let Some(data) = data {
+                        let fetched = count_new_headers(
+                            std::slice::from_ref(&data),
+                            &cached_uids,
+                        );
+                        let new_last = {
+                            let conn = db_ref.conn.lock().map_err(|e| e.to_string())?;
+                            apply_sync_to_cache(
+                                &conn,
+                                account,
+                                &data.mailbox_name,
+                                &data.folder,
+                                data.uid_validity,
+                                data.exists,
+                                &data.headers,
+                                data.flagged_uids.as_ref(),
+                                data.server_uids.as_ref(),
+                            )?
+                            .1
+                        };
+                        if data.folder == "inbox" {
+                            inbox_last = new_last;
+                        }
+                        fetched_total += fetched;
+                        eprintln!(
+                            "[refresh] account {} folder {} fetched {fetched}",
+                            account.id, data.folder
+                        );
+                        let _ = app_ref.emit(
+                            "sync-progress",
+                            serde_json::json!({
+                                "accountId": account.id,
+                                "email": account.email,
+                                "folder": data.folder,
+                                "fetched": fetched,
+                            }),
+                        );
                     }
-                    fetched_total += fetched;
+                }
+                let _ = session.logout().await;
+                Ok::<(usize, i64), String>((fetched_total, inbox_last))
+            };
+            match tokio::time::timeout(Duration::from_secs(45), work).await {
+                Ok(result) => break result,
+                Err(_) if attempt == 0 => {
+                    attempt += 1;
                     eprintln!(
-                        "[refresh] account {} folder {} fetched {fetched}",
-                        account.id, data.folder
-                    );
-                    let _ = app_ref.emit(
-                        "sync-progress",
-                        serde_json::json!({
-                            "accountId": account.id,
-                            "email": account.email,
-                            "folder": data.folder,
-                            "fetched": fetched,
-                        }),
+                        "[refresh] account {} timed out; retrying with a fresh connection",
+                        account.id
                     );
                 }
+                Err(_) => {
+                    break Err(
+                        "Sync timed out after 45 seconds (connection stalled).".to_string(),
+                    )
+                }
             }
-            let _ = session.logout().await;
-            Ok::<(usize, i64), String>((fetched_total, inbox_last))
         };
 
-        match tokio::time::timeout(Duration::from_secs(45), work).await {
-            Ok(Ok((fetched, last))) => synced.push(AccountSyncStatus {
+        match timeout_result {
+            Ok((fetched, last)) => synced.push(AccountSyncStatus {
                 account_id: account.id,
                 email: account.email.clone(),
                 fetched,
                 last_uid: last,
             }),
-            Ok(Err(e)) => errors.push(AccountFetchError {
+            Err(e) => errors.push(AccountFetchError {
                 account_id: account.id,
                 email: account.email.clone(),
                 message: e,
-            }),
-            Err(_) => errors.push(AccountFetchError {
-                account_id: account.id,
-                email: account.email.clone(),
-                message: "Sync timed out after 45 seconds (connection stalled).".to_string(),
             }),
         }
     }
@@ -3042,28 +3068,37 @@ async fn sync_account_inbox(
     let window_uids: std::collections::HashMap<String, std::collections::HashSet<u32>> =
         std::collections::HashMap::new();
     let limit = limit.unwrap_or(50);
-    let sync_future = async {
-        let mut session = account_imap_session(&account, &secret).await?;
-        let folders = sync_folders_with_session(
-            &mut session,
-            &account,
-            &last_uids,
-            &cached_uids,
-            &window_uids,
-            Some("inbox"),
-            limit,
-            false,
-        )
-        .await;
-        let _ = session.logout().await;
-        folders
-    };
-    let folder_datas =
-        match tokio::time::timeout(Duration::from_secs(45), sync_future).await {
-            Ok(Ok(datas)) => datas,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("Inbox sync timed out after 45 seconds.".to_string()),
+    let mut attempt = 0;
+    let folder_datas = loop {
+        let sync_future = async {
+            let mut session = account_imap_session(&account, &secret).await?;
+            let folders = sync_folders_with_session(
+                &mut session,
+                &account,
+                &last_uids,
+                &cached_uids,
+                &window_uids,
+                Some("inbox"),
+                limit,
+                false,
+            )
+            .await;
+            let _ = session.logout().await;
+            folders
         };
+        match tokio::time::timeout(Duration::from_secs(45), sync_future).await {
+            Ok(Ok(datas)) => break datas,
+            Ok(Err(e)) => return Err(e),
+            Err(_) if attempt == 0 => {
+                attempt += 1;
+                eprintln!(
+                    "[sync] inbox for account {} timed out; retrying with a fresh connection",
+                    account.id
+                );
+            }
+            Err(_) => return Err("Inbox sync timed out after 45 seconds.".to_string()),
+        }
+    };
     let fetched_total: usize = count_new_headers(&folder_datas, &cached_uids);
     {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;

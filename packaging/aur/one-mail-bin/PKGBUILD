@@ -11,7 +11,7 @@
 # See ../README.md for the full flow.
 
 pkgname=one-mail-bin
-pkgver=1.0.7
+pkgver=1.0.8
 pkgrel=1
 pkgdesc="Multi-account desktop email client with a unified inbox (Gmail, Zoho, iCloud, Outlook, Yahoo)"
 arch=('x86_64')

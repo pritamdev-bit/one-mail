@@ -621,6 +621,10 @@ function App() {
   );
   const pendingUpdateRef = useRef<Update | null>(null);
   const [fetchErrors, setFetchErrors] = useState<AccountFetchError[]>([]);
+  // Read by the focus handler below without re-subscribing on every change.
+  const fetchErrorsRef = useRef(fetchErrors);
+  fetchErrorsRef.current = fetchErrors;
+  const lastFocusSyncRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   // Sync-only status ("Syncing…", "Inbox is up to date.") — shown in the
@@ -1074,6 +1078,17 @@ function App() {
     void listen("app-focused", () => {
       void reloadMessages();
       void loadUnreadCounts();
+      // A background sync may have timed out while the window was hidden
+      // (common after sleep or a network change). Retry quietly on focus so
+      // the user doesn't have to press Refresh; the cooldown prevents a
+      // persistent failure from re-syncing on every focus event.
+      if (
+        fetchErrorsRef.current.length > 0 &&
+        Date.now() - lastFocusSyncRef.current > 60_000
+      ) {
+        lastFocusSyncRef.current = Date.now();
+        void syncRef.current({ silent: true });
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;

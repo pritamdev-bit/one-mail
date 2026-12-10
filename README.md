@@ -41,10 +41,10 @@ npm install
 npm run tauri dev
 ```
 
-### Windows installer (v1.0.7)
+### Windows installer (v1.0.8)
 
 `npm run tauri build` produces a per-user NSIS installer at
-`src-tauri/target/release/bundle/nsis/One Mail_1.0.7_x64-setup.exe`.
+`src-tauri/target/release/bundle/nsis/One Mail_1.0.8_x64-setup.exe`.
 It is **unsigned**, so SmartScreen may warn about an unknown publisher
 ("More info → Run anyway") until code signing is set up. Installed data
 (SQLite cache) lives in `%APPDATA%\com.local.onemail\`; account secrets stay
@@ -81,7 +81,7 @@ WEBKIT_DISABLE_DMABUF_RENDERER=1 one-mail
 For the AppImage:
 
 ```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.7_amd64.AppImage
+WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.8_amd64.AppImage
 ```
 
 To make it permanent for menu launches, add
@@ -108,7 +108,7 @@ npm run tauri build
 ```
 
 Windows and Linux releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
-on a version tag (`git tag v1.0.7 && git push origin v1.0.7`). The updater in
+on a version tag (`git tag v1.0.8 && git push origin v1.0.8`). The updater in
 Settings checks the latest GitHub release; Linux `.deb`/`.rpm` installs are
 updated through the package manager. macOS is not built.
 
