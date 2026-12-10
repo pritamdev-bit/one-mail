@@ -5533,6 +5533,7 @@ pub fn run() {
                                 .and_then(|mut cb| cb.set_text(code.clone()))
                             {
                                 Ok(()) => {
+                                    eprintln!("[notify] copied OTP code to clipboard");
                                     let _ = handle.emit("otp-copied", code);
                                 }
                                 Err(e) => {

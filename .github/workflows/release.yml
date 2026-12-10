@@ -1,6 +1,6 @@
 # Build and publish Windows and Linux installers on a version tag.
 #
-# Push a tag (e.g. `git tag v1.0.8 && git push origin v1.0.8`) or run this
+# Push a tag (e.g. `git tag v1.0.9 && git push origin v1.0.9`) or run this
 # workflow manually. tauri-action creates a DRAFT GitHub release with the
 # installers and updater artifacts (`.sig` + `latest.json`); the final
 # `publish` job flips it live only after every platform asset is attached.
@@ -63,6 +63,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
+            libwayland-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
