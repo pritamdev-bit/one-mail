@@ -2314,22 +2314,24 @@ function App() {
                   <span>Version</span>
                   <span className="setting-value">{appVersion || "—"}</span>
                 </div>
-                <button
-                  type="button"
-                  className="release-link"
-                  onClick={() =>
-                    void openUrl(
-                      "https://github.com/pritamdev-bit/one-mail/releases/latest",
-                    )
-                  }
-                >
-                  View releases on GitHub ↗
-                </button>
                 {updateMode === "package-manager" ? (
-                  <p className="update-status">
-                    Updates for this install are handled by your package
-                    manager (pacman, apt or dnf) — update One Mail there.
-                  </p>
+                  <>
+                    <button
+                      type="button"
+                      className="release-link"
+                      onClick={() =>
+                        void openUrl(
+                          "https://github.com/pritamdev-bit/one-mail/releases/latest",
+                        )
+                      }
+                    >
+                      View releases on GitHub ↗
+                    </button>
+                    <p className="update-status">
+                      Updates for this install are handled by your package
+                      manager (pacman, apt or dnf) — update One Mail there.
+                    </p>
+                  </>
                 ) : (
                   <>
                     <div className="update-row">
@@ -2343,6 +2345,17 @@ function App() {
                         }
                       >
                         Check for updates
+                      </button>
+                      <button
+                        type="button"
+                        className="release-link"
+                        onClick={() =>
+                          void openUrl(
+                            "https://github.com/pritamdev-bit/one-mail/releases/latest",
+                          )
+                        }
+                      >
+                        View releases on GitHub ↗
                       </button>
                       {updateStatus.kind === "available" && (
                         <button

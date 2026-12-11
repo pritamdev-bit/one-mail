@@ -672,8 +672,13 @@ button:disabled {
 .update-row {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-top: 8px;
+}
+
+.update-row .release-link {
+  margin: 0;
 }
 
 .update-status {
