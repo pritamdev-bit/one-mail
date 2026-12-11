@@ -691,6 +691,26 @@ button:disabled {
   font-weight: 600;
 }
 
+.release-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 0 10px;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--accent-text);
+  font: inherit;
+  font-size: 0.8667rem;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.release-link:hover {
+  color: var(--text);
+}
+
 .setting-row {
   display: flex;
   align-items: center;

@@ -455,6 +455,44 @@ function sanitizeEmailHtml(html: string, showImages: boolean): string {
   return doc.body.innerHTML;
 }
 
+/** Open an email link in the system browser. Only absolute http(s) and
+ * mailto links are allowed; relative and custom schemes are ignored. */
+function openEmailLink(href: string) {
+  try {
+    const url = new URL(href);
+    if (
+      url.protocol === "http:" ||
+      url.protocol === "https:" ||
+      url.protocol === "mailto:"
+    ) {
+      void openUrl(url.href);
+    }
+  } catch {
+    // Relative or malformed link: nothing sensible to open.
+  }
+}
+
+const emailLinkDocs = new WeakSet<Document>();
+
+/** The reading pane iframe is sandboxed without scripts. With
+ * `allow-same-origin` the parent can attach this click interceptor, so
+ * links open in the system browser instead of being blocked. */
+function attachEmailLinkHandler(frame: HTMLIFrameElement) {
+  const doc = frame.contentDocument;
+  if (!doc || emailLinkDocs.has(doc)) return;
+  emailLinkDocs.add(doc);
+  doc.addEventListener("click", (event) => {
+    const target = event.target as Element | null;
+    const anchor = target?.closest?.("a");
+    if (!anchor) return;
+    const href = anchor.getAttribute("href");
+    if (!href) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openEmailLink(href);
+  });
+}
+
 /** Wraps a sanitized fragment as a full iframe document carrying the slim
  * themed scrollbar (parent CSS doesn't cascade into srcDoc documents). */
 function wrapEmailDoc(fragment: string): string {
@@ -2276,6 +2314,17 @@ function App() {
                   <span>Version</span>
                   <span className="setting-value">{appVersion || "—"}</span>
                 </div>
+                <button
+                  type="button"
+                  className="release-link"
+                  onClick={() =>
+                    void openUrl(
+                      "https://github.com/pritamdev-bit/one-mail/releases/latest",
+                    )
+                  }
+                >
+                  View releases on GitHub ↗
+                </button>
                 {updateMode === "package-manager" ? (
                   <p className="update-status">
                     Updates for this install are handled by your package
@@ -2571,7 +2620,10 @@ function App() {
                       key={`${detail.id}-md`}
                       className="email-frame"
                       title="Email content"
-                      sandbox=""
+                      sandbox="allow-same-origin"
+                      onLoad={(event) =>
+                        attachEmailLinkHandler(event.currentTarget)
+                      }
                       srcDoc={wrapEmailDoc(renderMarkdown(detail.bodyText))}
                     />
                   ) : detail.bodyHtml ? (
@@ -2579,7 +2631,10 @@ function App() {
                       key={`${detail.id}-html`}
                       className="email-frame"
                       title="Email content"
-                      sandbox=""
+                      sandbox="allow-same-origin"
+                      onLoad={(event) =>
+                        attachEmailLinkHandler(event.currentTarget)
+                      }
                       srcDoc={wrapEmailDoc(
                         sanitizeEmailHtml(detail.bodyHtml, true),
                       )}
