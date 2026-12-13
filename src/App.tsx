@@ -152,6 +152,65 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "archive", label: "Archive" },
 ];
 
+function SectionIcon({ id }: { id: TabId }) {
+  const common = {
+    className: "tab-icon",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.8,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  switch (id) {
+    case "inbox":
+      return (
+        <svg {...common}>
+          <path d="M22 12h-6l-2 3h-4l-2-3H2" />
+          <path d="M5.5 5h13L22 12v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z" />
+        </svg>
+      );
+    case "starred":
+      return (
+        <svg {...common}>
+          <path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z" />
+        </svg>
+      );
+    case "sent":
+      return (
+        <svg {...common}>
+          <path d="M22 2 11 13" />
+          <path d="M22 2 15 22l-4-9-9-4z" />
+        </svg>
+      );
+    case "drafts":
+      return (
+        <svg {...common}>
+          <path d="M12 20h9" />
+          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />
+        </svg>
+      );
+    case "trash":
+      return (
+        <svg {...common}>
+          <path d="M3 6h18" />
+          <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+          <path d="M10 11v6M14 11v6" />
+        </svg>
+      );
+    case "archive":
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="4" rx="1" />
+          <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8" />
+          <path d="M10 12h4" />
+        </svg>
+      );
+  }
+}
+
 const SETUP_STEPS: Record<string, string> = {
   gmail:
     "Gmail uses OAuth2: click “Sign in with Google” below first, then add the account — its refresh token goes to the OS keychain. No IMAP-enable step needed (always on for personal accounts).",
@@ -329,6 +388,24 @@ function RefreshIcon() {
     >
       <path d="M21 12a9 9 0 1 1-2.6-6.3" />
       <path d="M21 3v6h-6" />
+    </svg>
+  );
+}
+
+function HomeIcon() {
+  return (
+    <svg
+      className="inline-icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 10.5 12 3l9 7.5" />
+      <path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5" />
     </svg>
   );
 }
@@ -609,6 +686,22 @@ const ZOOM_MIN = 50;
 const ZOOM_MAX = 200;
 const ZOOM_STEP = 10;
 
+// Last account chosen in the top-left dropdown. "all" means the unified
+// inbox; a numeric value is an account id. Missing = first launch.
+const ACCOUNT_FILTER_KEY = "one-mail-account-filter";
+
+function loadSavedAccountFilter(): number | null | undefined {
+  try {
+    const raw = localStorage.getItem(ACCOUNT_FILTER_KEY);
+    if (raw === null) return undefined;
+    if (raw === "all") return null;
+    const id = Number(raw);
+    return Number.isFinite(id) && id > 0 ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function loadZoomPercent(): number {
   try {
     const raw = localStorage.getItem(ZOOM_KEY);
@@ -800,6 +893,16 @@ function App() {
   const selectAccount = useCallback((id: number | null) => {
     accountFilterRef.current = id;
     setAccountFilter(id);
+    // Remember the user's choice so the app reopens on the same account
+    // (or "All accounts") instead of resetting to the first account.
+    try {
+      localStorage.setItem(
+        ACCOUNT_FILTER_KEY,
+        id === null ? "all" : String(id),
+      );
+    } catch {
+      // Persistence is a nicety; ignore failures.
+    }
   }, []);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [sidebarWidth, setSidebarWidth] = useState<number | null>(() => {
@@ -989,7 +1092,20 @@ function App() {
     setPresets(pres);
     if (!initializedRef.current && accs.length > 0) {
       initializedRef.current = true;
-      selectAccount(accs[0].id);
+      // Restore the account picked in the previous session. Fall back to
+      // the first account when nothing was saved or the saved account is
+      // gone (e.g. removed since the last launch).
+      const saved = loadSavedAccountFilter();
+      if (saved === null) {
+        selectAccount(null);
+      } else if (
+        typeof saved === "number" &&
+        accs.some((a) => a.id === saved)
+      ) {
+        selectAccount(saved);
+      } else {
+        selectAccount(accs[0].id);
+      }
     } else if (
       accountFilterRef.current !== null &&
       !accs.some((a) => a.id === accountFilterRef.current)
@@ -1748,6 +1864,19 @@ function App() {
     [selectAccount],
   );
 
+  // Home button: back to the Inbox in one click from any folder, search or
+  // open message, without changing the selected account.
+  const goHome = useCallback(() => {
+    setActiveTab("inbox");
+    setShowSettings(false);
+    setAccountMenuOpen(false);
+    setSelectedMessageId(null);
+    setDetail(null);
+    setError(null);
+    setSearchQuery("");
+    setUnreadOnly(false);
+  }, []);
+
   // --- Derived display data ---------------------------------------------------
 
   const displayProviders = useMemo(
@@ -1826,6 +1955,15 @@ function App() {
         <div className="brand">
           <LogoMark />
           <span className="brand-name">One Mail</span>
+          <button
+            type="button"
+            className="brand-home"
+            onClick={goHome}
+            title="Home — Inbox"
+            aria-label="Go to Inbox"
+          >
+            <HomeIcon />
+          </button>
         </div>
 
         <button
@@ -2402,35 +2540,40 @@ function App() {
             <>
           {selectedMessageId === null && (
           <nav className="tabs" aria-label="Mail folders">
-            {TABS.map((t) => (
+            <div className="tab-list">
+              {TABS.map((t) => (
+                <button
+                  key={t.id}
+                  className={activeTab === t.id ? "tab active" : "tab"}
+                  aria-pressed={activeTab === t.id}
+                  onClick={() => setActiveTab(t.id)}
+                >
+                  <SectionIcon id={t.id} />
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <div className="tab-actions">
               <button
-                key={t.id}
-                className={activeTab === t.id ? "tab active" : "tab"}
-                aria-pressed={activeTab === t.id}
-                onClick={() => setActiveTab(t.id)}
+                type="button"
+                className="icon-btn refresh-btn"
+                title="Refresh"
+                aria-label="Refresh"
+                onClick={() => void syncAndReload()}
+                disabled={loading || signingIn}
               >
-                {t.label}
+                <RefreshIcon />
               </button>
-            ))}
-            <button
-              type="button"
-              className="icon-btn refresh-btn"
-              title="Refresh"
-              aria-label="Refresh"
-              onClick={() => void syncAndReload()}
-              disabled={loading || signingIn}
-            >
-              <RefreshIcon />
-            </button>
-            <button
-              className={`filter-btn${unreadOnly ? " active" : ""}`}
-              aria-pressed={unreadOnly}
-              title="Show unread only"
-              onClick={() => setUnreadOnly((v) => !v)}
-            >
-              <SlidersIcon />
-              Filter
-            </button>
+              <button
+                className={`filter-btn${unreadOnly ? " active" : ""}`}
+                aria-pressed={unreadOnly}
+                title="Show unread only"
+                onClick={() => setUnreadOnly((v) => !v)}
+              >
+                <SlidersIcon />
+                Filter
+              </button>
+            </div>
           </nav>
           )}
 

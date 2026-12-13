@@ -285,7 +285,15 @@ button:disabled {
 
 .sidebar.icon-only .brand {
   justify-content: center;
+  flex-direction: column;
+  gap: 8px;
   margin-bottom: 18px;
+}
+
+.sidebar.icon-only .brand-home {
+  margin-left: 0;
+  width: 30px;
+  height: 30px;
 }
 
 .sidebar.icon-only .brand-name,
@@ -370,6 +378,27 @@ button:disabled {
   margin-bottom: 22px;
 }
 
+.brand-home {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  margin-left: auto;
+  color: var(--accent);
+  border-radius: 6px;
+  flex: 0 0 auto;
+}
+
+.brand-home:hover {
+  background: var(--hover-strong);
+}
+
+.brand-home .inline-icon {
+  width: 19px;
+  height: 19px;
+}
+
 .logo-mark {
   width: 24px;
   height: 24px;
@@ -381,6 +410,10 @@ button:disabled {
   font-size: 1.7333rem;
   font-weight: 700;
   letter-spacing: -0.01em;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .compose-btn {
@@ -1142,17 +1175,42 @@ button:disabled {
 .tabs {
   display: flex;
   align-items: center;
-  gap: 34px;
+  justify-content: space-between;
+  gap: 24px;
   margin-top: 18px;
   border-bottom: 1px solid var(--line);
 }
 
+.tab-list {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tab-list::-webkit-scrollbar {
+  display: none;
+}
+
 .tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-size: 1.2667rem;
   color: var(--muted);
   padding: 8px 2px 12px;
   border-bottom: 4px solid transparent;
   margin-bottom: -1px;
+  white-space: nowrap;
+}
+
+.tab-icon {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  color: var(--accent);
 }
 
 .tab:hover {
@@ -1165,9 +1223,14 @@ button:disabled {
   border-bottom-color: var(--accent);
 }
 
+.tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex: 0 0 auto;
+}
+
 .tabs .refresh-btn {
-  margin-left: auto;
-  margin-right: -22px;
   width: auto;
   height: auto;
   padding: 8px 2px 12px;
@@ -1760,8 +1823,15 @@ button:disabled {
   }
 
   .tabs {
+    gap: 16px;
+  }
+
+  .tab-list {
     gap: 20px;
-    overflow-x: auto;
+  }
+
+  .tab {
+    font-size: 1.1333rem;
   }
 
   .message-row {
