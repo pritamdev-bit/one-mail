@@ -294,6 +294,8 @@ button:disabled {
   margin-left: 0;
   width: 30px;
   height: 30px;
+  /* Match the optical centre axis of the logo and account icons below. */
+  transform: translateX(-6px);
 }
 
 .sidebar.icon-only .brand-name,
