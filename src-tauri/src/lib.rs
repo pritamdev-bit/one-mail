@@ -4179,33 +4179,43 @@ fn parse_activation(uri: &str) -> Option<Activation> {
 /// Handles `onemail://open?messageId=…` / `onemail://copy-code?code=…`
 /// activations from a toast click (Windows protocol activation).
 fn handle_activation(app: &tauri::AppHandle, uri: &str) {
+    match parse_activation(uri) {
+        Some(Activation::OpenMessage(id)) => open_message(app, id),
+        Some(Activation::CopyCode(code)) => copy_otp_code(app, code),
+        None => {}
+    }
+}
+
+/// Opens a message from a notification click: park the id for a cold-start
+/// webview, bring the window forward, and tell the frontend.
+fn open_message(app: &tauri::AppHandle, id: i64) {
     use tauri::Emitter as _;
     use tauri::Manager as _;
 
-    match parse_activation(uri) {
-        Some(Activation::OpenMessage(id)) => {
-            if let Some(state) = app.try_state::<PendingOpen>() {
-                if let Ok(mut slot) = state.message_id.lock() {
-                    *slot = Some(id);
-                }
-            }
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            let _ = app.emit("open-message", id);
+    if let Some(state) = app.try_state::<PendingOpen>() {
+        if let Ok(mut slot) = state.message_id.lock() {
+            *slot = Some(id);
         }
-        Some(Activation::CopyCode(code)) => {
-            match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(code.clone())) {
-                Ok(()) => {
-                    eprintln!("[notify] copied OTP code to clipboard");
-                    let _ = app.emit("otp-copied", code);
-                }
-                Err(e) => eprintln!("[notify] clipboard copy failed: {e}"),
-            }
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    let _ = app.emit("open-message", id);
+}
+
+/// Copies an OTP code from the notification's "Copy code" button. This is a
+/// background action: it must never bring the mail window forward.
+fn copy_otp_code(app: &tauri::AppHandle, code: String) {
+    use tauri::Emitter as _;
+
+    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(code.clone())) {
+        Ok(()) => {
+            eprintln!("[notify] copied OTP code to clipboard");
+            let _ = app.emit("otp-copied", code);
         }
-        None => {}
+        Err(e) => eprintln!("[notify] clipboard copy failed: {e}"),
     }
 }
 
@@ -6110,13 +6120,20 @@ pub fn run() {
         // process with competing IDLE watchers and DB locks.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             use tauri::Manager as _;
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            if let Some(uri) = argv.iter().find(|arg| arg.starts_with("onemail:")) {
-                handle_activation(app, uri);
+            // A toast activation arrives as a second process launched through
+            // the `onemail:` protocol. "Copy code" is a background action and
+            // must not bring the window forward; only opening a message (or a
+            // normal second launch) focuses the app.
+            match argv.iter().find_map(|arg| parse_activation(arg)) {
+                Some(Activation::CopyCode(code)) => copy_otp_code(app, code),
+                Some(Activation::OpenMessage(id)) => open_message(app, id),
+                None => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
             }
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -6243,9 +6260,19 @@ pub fn run() {
                 message_id: Mutex::new(None),
             });
             // Cold start from a toast click: Windows launched us through the
-            // `onemail:` protocol, so the URI is in our own argv. Store it for
-            // the webview (which is not listening yet) to drain on mount.
+            // `onemail:` protocol, so the URI is in our own argv. Opening a
+            // message is parked for the webview (not listening yet) to drain
+            // on mount. "Copy code" is a background action: copy it and exit
+            // without showing the mail window.
             if let Some(uri) = std::env::args().find(|arg| arg.starts_with("onemail:")) {
+                if let Some(Activation::CopyCode(code)) = parse_activation(&uri) {
+                    copy_otp_code(app.handle(), code);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                    app.handle().exit(0);
+                    return Ok(());
+                }
                 handle_activation(app.handle(), &uri);
             }
             // Force the window (title bar / Alt+Tab / taskbar) to use the
