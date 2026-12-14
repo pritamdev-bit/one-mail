@@ -1,6 +1,6 @@
 [package]
 name = "one-mail"
-version = "1.0.13"
+version = "1.0.14"
 description = "One Mail — multi-account email client (Tauri + Rust + React)"
 authors = ["you"]
 edition = "2024"

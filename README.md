@@ -23,8 +23,8 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 - **Multi-account unified inbox** — Gmail (OAuth2 sign-in, multiple Google accounts), Zoho Mail (personal/free incl. India `.in`, and paid-org regions; account password or app-specific password when 2FA is on), Yahoo Mail and iCloud Mail (app-password presets). Add/Test/Delete accounts from the sidebar, with per-provider setup guidance in the Add Account form.
 - **Local cache + incremental sync** — messages are stored in SQLite and synced by UID delta (`last_uid` + `uid_validity` per mailbox), so the inbox renders instantly from cache and Refresh only fetches what's new. Per-account sync errors never block other accounts.
 - **Reading pane with automatic format detection** — genuinely authored HTML renders in a sanitized, sandboxed iframe (inline `cid:` images embedded, so newsletters display completely); markdown-looking plain text renders as markdown; anything else is clean plain text. Opened messages show a snippet in the list.
-- **Attachments** — listed with sizes; **Save** writes the decoded file to your OS Downloads folder.
-- **Compose & reply** — plain-text sending via SMTP from the account of your choice: XOAUTH2 for Gmail, PLAIN/LOGIN for password providers, always over TLS.
+- **Attachments** — incoming files are listed with sizes; **Save** writes the decoded file to your OS Downloads folder.
+- **Compose & reply** — plain-text sending via SMTP from the account of your choice to any number of To, Cc and Bcc recipients, with file attachments up to 12 MB total: XOAUTH2 for Gmail, PLAIN/LOGIN for password providers, always over TLS.
 - **Read/unread** — opening a message marks it read on the server; the reading pane can toggle the flag either way (synced + cached).
 - **Folders, search, move** — Inbox/Starred/Sent/Drafts/Trash/Archive tabs backed by real per-account IMAP folders (UID-delta synced like the inbox); FTS5 full-text search across the whole local cache (scoped to the current folder/account); star/unstar from the list or reading pane; Archive, Delete (permanent from Trash), and Restore-to-Inbox via IMAP MOVE with a COPY+EXPUNGE fallback.
 - **Live updates & unread counts** — a per-account IMAP IDLE watcher (25-minute reconnect cycles with fresh auth; 60-second NOOP polling fallback for servers without IDLE) silently syncs new mail as it arrives; per-account unread counts show in the sidebar and the title total.
@@ -41,10 +41,10 @@ npm install
 npm run tauri dev
 ```
 
-### Windows installer (v1.0.13)
+### Windows installer (v1.0.14)
 
 `npm run tauri build` produces a per-user NSIS installer at
-`src-tauri/target/release/bundle/nsis/One Mail_1.0.13_x64-setup.exe`.
+`src-tauri/target/release/bundle/nsis/One Mail_1.0.14_x64-setup.exe`.
 It is **unsigned**, so SmartScreen may warn about an unknown publisher
 ("More info → Run anyway") until code signing is set up. Installed data
 (SQLite cache) lives in `%APPDATA%\com.local.onemail\`; account secrets stay
@@ -81,7 +81,7 @@ WEBKIT_DISABLE_DMABUF_RENDERER=1 one-mail
 For the AppImage:
 
 ```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.13_amd64.AppImage
+WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.14_amd64.AppImage
 ```
 
 To make it permanent for menu launches, add
@@ -108,7 +108,7 @@ npm run tauri build
 ```
 
 Windows and Linux releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
-on a version tag (`git tag v1.0.13 && git push origin v1.0.13`). The updater in
+on a version tag (`git tag v1.0.14 && git push origin v1.0.14`). The updater in
 Settings checks the latest GitHub release; Linux `.deb`/`.rpm` installs are
 updated through the package manager. macOS is not built.
 

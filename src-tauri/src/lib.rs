@@ -4759,21 +4759,150 @@ async fn save_attachment(
     Ok(dest.display().to_string())
 }
 
-/// Sends a (plain-text) email from one account via SMTP:
-/// PLAIN/LOGIN + password for password accounts, XOAUTH2 + access token
-/// (refreshed from the keychain-stored refresh token) for Gmail OAuth.
+/// One attachment picked in the compose modal. Bytes travel base64-encoded
+/// through the webview boundary; the backend decodes them and enforces the cap.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendAttachment {
+    filename: String,
+    mime: String,
+    data_base64: String,
+}
+
+/// Total size cap for outgoing attachments, chosen to stay comfortably below
+/// common SMTP mailbox limits after MIME/base64 expansion.
+const MAX_ATTACHMENT_BYTES: usize = 12 * 1024 * 1024;
+
+fn parse_recipient_addresses(
+    raw: &[String],
+    field: &str,
+) -> Result<Vec<lettre::address::Address>, String> {
+    let mut addresses = Vec::new();
+    for entry in raw {
+        for part in entry.split([',', ';']) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            addresses.push(
+                part.parse::<lettre::address::Address>()
+                    .map_err(|e| format!("invalid {field} address '{part}': {e}"))?,
+            );
+        }
+    }
+    Ok(addresses)
+}
+
+/// Rejects messages with an empty subject or body. Whitespace-only counts as
+/// empty, so a stray space cannot smuggle an empty message through SMTP.
+fn validate_compose_content(subject: &str, body: &str) -> Result<(), String> {
+    if subject.trim().is_empty() {
+        return Err("Add a subject before sending.".to_string());
+    }
+    if body.trim().is_empty() {
+        return Err("Write a message before sending.".to_string());
+    }
+    Ok(())
+}
+
+/// Builds the RFC 5322 message (headers, plain-text body and attachments).
+/// Split out from `send_email` so the MIME layout is unit-testable without
+/// opening an SMTP connection.
+fn build_outgoing_message(
+    from: lettre::address::Address,
+    to_addrs: Vec<lettre::address::Address>,
+    cc_addrs: Vec<lettre::address::Address>,
+    bcc_addrs: Vec<lettre::address::Address>,
+    subject: String,
+    body: String,
+    decoded: Vec<(String, lettre::message::header::ContentType, Vec<u8>)>,
+) -> Result<lettre::Message, String> {
+    use lettre::message::{Attachment, MultiPart, SinglePart};
+
+    let mut builder = lettre::Message::builder().from(from.into()).subject(subject);
+    for addr in to_addrs {
+        builder = builder.to(addr.into());
+    }
+    for addr in cc_addrs {
+        builder = builder.cc(addr.into());
+    }
+    for addr in bcc_addrs {
+        builder = builder.bcc(addr.into());
+    }
+
+    if decoded.is_empty() {
+        builder
+            .body(body)
+            .map_err(|e| format!("building message: {e}"))
+    } else {
+        let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(body));
+        for (filename, content_type, bytes) in decoded {
+            multipart =
+                multipart.singlepart(Attachment::new(filename).body(bytes, content_type));
+        }
+        builder
+            .multipart(multipart)
+            .map_err(|e| format!("building message: {e}"))
+    }
+}
+
+/// Sends a plain-text email from one account via SMTP, with any number of
+/// To/Cc/Bcc recipients and optional attachments: PLAIN/LOGIN + password for
+/// password accounts, XOAUTH2 + access token (refreshed from the
+/// keychain-stored refresh token) for Gmail OAuth.
 #[tauri::command]
 async fn send_email(
     db: tauri::State<'_, DbState>,
     account_id: i64,
-    to: String,
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
     subject: String,
     body: String,
+    attachments: Vec<SendAttachment>,
 ) -> Result<String, String> {
-    use lettre::{AsyncTransport, AsyncSmtpTransport, Tokio1Executor};
+    use lettre::message::header::ContentType;
+    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+
+    validate_compose_content(&subject, &body)?;
 
     let account = load_account_by_id(&db, account_id)?;
     let secret = get_secret(account.id)?;
+
+    let to_addrs = parse_recipient_addresses(&to, "To")?;
+    if to_addrs.is_empty() {
+        return Err("Add at least one recipient in To.".to_string());
+    }
+    let cc_addrs = parse_recipient_addresses(&cc, "Cc")?;
+    let bcc_addrs = parse_recipient_addresses(&bcc, "Bcc")?;
+
+    let mut decoded: Vec<(String, ContentType, Vec<u8>)> =
+        Vec::with_capacity(attachments.len());
+    let mut attachment_bytes = 0usize;
+    for attachment in attachments {
+        use base64::Engine as _;
+        if attachment.data_base64.len() > MAX_ATTACHMENT_BYTES * 2 {
+            return Err("Attachments exceed the 12 MB total limit.".to_string());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(attachment.data_base64.trim())
+            .map_err(|e| format!("decoding attachment '{}': {e}", attachment.filename))?;
+        attachment_bytes = attachment_bytes.saturating_add(bytes.len());
+        if attachment_bytes > MAX_ATTACHMENT_BYTES {
+            return Err("Attachments exceed the 12 MB total limit.".to_string());
+        }
+        let filename = std::path::Path::new(&attachment.filename)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "attachment".to_string())
+            .replace('\r', "")
+            .replace('\n', "");
+        let content_type = ContentType::parse(&attachment.mime).unwrap_or_else(|_| {
+            ContentType::parse("application/octet-stream").expect("valid MIME type")
+        });
+        decoded.push((filename, content_type, bytes));
+    }
 
     let (credentials, mechanisms) = if account.auth_type == "oauth2" {
         let (access_token, rotated) =
@@ -4818,28 +4947,124 @@ async fn send_email(
         .email
         .parse()
         .map_err(|e| format!("invalid account address {}: {e}", account.email))?;
-    let to_addr: lettre::address::Address = to
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid recipient '{}': {e}", to.trim()))?;
-    let email = lettre::Message::builder()
-        .from(from.into())
-        .to(to_addr.into())
-        .subject(subject)
-        .body(body)
-        .map_err(|e| format!("building message: {e}"))?;
+    let recipient_count = to_addrs.len() + cc_addrs.len() + bcc_addrs.len();
+    let email = build_outgoing_message(
+        from,
+        to_addrs,
+        cc_addrs,
+        bcc_addrs,
+        subject,
+        body,
+        decoded,
+    )?;
 
-    tokio::time::timeout(Duration::from_secs(45), transport.send(email))
+    // Attachments can push the SMTP transaction well past the plain-text
+    // timeout, especially on slower upstream connections.
+    let send_timeout = if attachment_bytes > 0 { 240 } else { 45 };
+    tokio::time::timeout(Duration::from_secs(send_timeout), transport.send(email))
         .await
-        .map_err(|_| "SMTP send timed out after 45 seconds.".to_string())?
+        .map_err(|_| format!("SMTP send timed out after {send_timeout} seconds."))?
         .map_err(|e| format!("SMTP send failed: {e}"))?;
     transport.shutdown().await;
 
-    Ok(format!("Message sent to {}", to.trim()))
+    Ok(format!(
+        "Message sent to {recipient_count} recipient{}.",
+        if recipient_count == 1 { "" } else { "s" }
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recipients_parse_multiple_separators_and_fields() {
+        use super::parse_recipient_addresses;
+
+        let raw = vec![
+            "a@example.com, b@example.com".to_string(),
+            " c@example.com; ".to_string(),
+        ];
+        let parsed = parse_recipient_addresses(&raw, "To").expect("parse recipients");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].to_string(), "a@example.com");
+        assert_eq!(parsed[1].to_string(), "b@example.com");
+        assert_eq!(parsed[2].to_string(), "c@example.com");
+    }
+
+    #[test]
+    fn invalid_recipient_is_rejected() {
+        use super::parse_recipient_addresses;
+
+        let err = parse_recipient_addresses(&["not-an-address".to_string()], "To")
+            .expect_err("invalid address must fail");
+        assert!(err.contains("invalid To address"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn empty_subject_or_body_is_rejected() {
+        use super::validate_compose_content;
+
+        assert!(validate_compose_content("Subject", "Body").is_ok());
+        let err = validate_compose_content("   ", "Body").expect_err("empty subject must fail");
+        assert!(err.contains("subject"), "unexpected error: {err}");
+        let err = validate_compose_content("Subject", " \n\t ").expect_err("empty body must fail");
+        assert!(err.contains("message"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn outgoing_message_contains_all_recipients_and_attachment() {
+        use super::{build_outgoing_message, parse_recipient_addresses};
+
+        let from = "me@example.com".parse().expect("from address");
+        let to = parse_recipient_addresses(
+            &["a@example.com, b@example.com".to_string()],
+            "To",
+        )
+        .expect("to addresses");
+        let cc =
+            parse_recipient_addresses(&["c@example.com".to_string()], "Cc").expect("cc address");
+        let email = build_outgoing_message(
+            from,
+            to,
+            cc,
+            Vec::new(),
+            "Attachment test".to_string(),
+            "Please see attached.".to_string(),
+            vec![(
+                "note.txt".to_string(),
+                lettre::message::header::ContentType::parse("text/plain")
+                    .expect("content type"),
+                b"hello attachment".to_vec(),
+            )],
+        )
+        .expect("build message");
+
+        let raw = email.formatted();
+        let parsed = mail_parser::MessageParser::new()
+            .parse(&raw)
+            .expect("parse generated message");
+        assert_eq!(parsed.subject(), Some("Attachment test"));
+        let to_addrs: Vec<_> = parsed
+            .to()
+            .expect("To header")
+            .mailboxes()
+            .filter_map(|mailbox| mailbox.address())
+            .collect();
+        assert_eq!(to_addrs, ["a@example.com", "b@example.com"]);
+        let cc_addrs: Vec<_> = parsed
+            .cc()
+            .expect("Cc header")
+            .mailboxes()
+            .filter_map(|mailbox| mailbox.address())
+            .collect();
+        assert_eq!(cc_addrs, ["c@example.com"]);
+        assert_eq!(parsed.body_text(0).as_deref(), Some("Please see attached."));
+
+        let attachments: Vec<_> = parsed.attachments().collect();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].attachment_name(), Some("note.txt"));
+        assert_eq!(attachments[0].decoded().as_ref(), b"hello attachment");
+    }
+
     #[test]
     fn bundled_sqlite_has_fts5() {
         let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");

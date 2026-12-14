@@ -497,6 +497,23 @@ function EyeOffIcon() {
   );
 }
 
+function PaperclipIcon() {
+  return (
+    <svg
+      className="inline-icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 11.5 12.5 20a5.5 5.5 0 0 1-7.8-7.8l8.5-8.5a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.5a1.9 1.9 0 0 1-2.6-2.6l7.8-7.8" />
+    </svg>
+  );
+}
+
 // --- Email HTML sanitizer (Phase 4, U11 decision) -----------------------------
 // HTML mail is untrusted: strip scripts/embeds/forms/handlers and dangerous
 // URLs, and (by default) remote images. The result renders in a sandboxed
@@ -637,6 +654,38 @@ function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// --- Compose helpers ----------------------------------------------------------
+
+interface ComposeAttachment {
+  key: string;
+  file: File;
+}
+
+/** Total cap across all attachments; must match `MAX_ATTACHMENT_BYTES` in Rust. */
+const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+const EMAIL_PATTERN = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/;
+
+function parseRecipients(value: string): string[] {
+  return value
+    .split(/[,;]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () =>
+      reject(reader.error ?? new Error(`Could not read ${file.name}.`));
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma === -1 ? result : result.slice(comma + 1));
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 // --- Date helpers -------------------------------------------------------------
@@ -994,10 +1043,21 @@ function App() {
   const [showCompose, setShowCompose] = useState(false);
   const [composeAccountId, setComposeAccountId] = useState(0);
   const [composeTo, setComposeTo] = useState("");
+  const [composeCc, setComposeCc] = useState("");
+  const [composeBcc, setComposeBcc] = useState("");
+  const [showComposeCcBcc, setShowComposeCcBcc] = useState(false);
   const [composeSubject, setComposeSubject] = useState("");
   const [composeBody, setComposeBody] = useState("");
+  const [composeAttachments, setComposeAttachments] = useState<ComposeAttachment[]>([]);
+  const [composeAttachmentError, setComposeAttachmentError] = useState<string | null>(null);
   const [composeSending, setComposeSending] = useState(false);
   const [composeError, setComposeError] = useState<string | null>(null);
+  const composeFileInputRef = useRef<HTMLInputElement>(null);
+
+  const composeAttachmentBytes = useMemo(
+    () => composeAttachments.reduce((sum, item) => sum + item.file.size, 0),
+    [composeAttachments],
+  );
 
   const selectedPreset = useMemo(
     () => presets.find((p) => p.id === formProvider) ?? presets[0],
@@ -1822,23 +1882,115 @@ function App() {
         prefill?.accountId ?? accountFilter ?? accounts[0].id,
       );
       setComposeTo(prefill?.to ?? "");
+      setComposeCc("");
+      setComposeBcc("");
+      setShowComposeCcBcc(false);
       setComposeSubject(prefill?.subject ?? "");
       setComposeBody("");
+      setComposeAttachments([]);
+      setComposeAttachmentError(null);
       setComposeError(null);
       setShowCompose(true);
     },
     [accounts, accountFilter],
   );
 
+  const pickComposeAttachments = useCallback(
+    (files: FileList | null) => {
+      if (!files || files.length === 0) return;
+      let total = composeAttachments.reduce((sum, item) => sum + item.file.size, 0);
+      const seen = new Set(composeAttachments.map((item) => item.key));
+      const accepted: ComposeAttachment[] = [];
+      const rejected: string[] = [];
+      let duplicates = 0;
+
+      for (const file of Array.from(files)) {
+        const key = `${file.name}:${file.size}:${file.lastModified}`;
+        if (seen.has(key)) {
+          duplicates += 1;
+          continue;
+        }
+        if (total + file.size > MAX_ATTACHMENT_BYTES) {
+          rejected.push(file.name);
+          continue;
+        }
+        seen.add(key);
+        total += file.size;
+        accepted.push({ key, file });
+      }
+
+      if (accepted.length > 0) {
+        setComposeAttachments((prev) => [...prev, ...accepted]);
+      }
+      const notices: string[] = [];
+      if (rejected.length > 0) {
+        notices.push(
+          `Skipped ${rejected.join(", ")} — attachments are limited to 12 MB in total.`,
+        );
+      }
+      if (duplicates > 0) {
+        notices.push(
+          `${duplicates} duplicate file${duplicates === 1 ? "" : "s"} ignored.`,
+        );
+      }
+      setComposeAttachmentError(notices.length > 0 ? notices.join(" ") : null);
+    },
+    [composeAttachments],
+  );
+
+  const removeComposeAttachment = useCallback((key: string) => {
+    setComposeAttachments((prev) => prev.filter((item) => item.key !== key));
+    setComposeAttachmentError(null);
+  }, []);
+
   const sendCompose = useCallback(async () => {
+    const to = parseRecipients(composeTo);
+    const cc = parseRecipients(composeCc);
+    const bcc = parseRecipients(composeBcc);
+    if (to.length === 0) {
+      setComposeError("Add at least one recipient in To.");
+      return;
+    }
+    const invalid = [...to, ...cc, ...bcc].filter(
+      (address) => !EMAIL_PATTERN.test(address),
+    );
+    if (invalid.length > 0) {
+      setComposeError(
+        `Check ${invalid.length === 1 ? "this address" : "these addresses"}: ${invalid.join(", ")}`,
+      );
+      return;
+    }
+    if (!composeSubject.trim()) {
+      setComposeError("Add a subject before sending.");
+      return;
+    }
+    if (!composeBody.trim()) {
+      setComposeError("Write a message before sending.");
+      return;
+    }
+    if (composeAttachmentBytes > MAX_ATTACHMENT_BYTES) {
+      setComposeError("Attachments are limited to 12 MB in total.");
+      return;
+    }
+
     setComposeSending(true);
     setComposeError(null);
     try {
+      const attachments = await Promise.all(
+        composeAttachments.map(async ({ file }) => ({
+          filename: file.name,
+          mime: file.type || "application/octet-stream",
+          dataBase64: await fileToBase64(file),
+        })),
+      );
       const msg = await invoke<string>("send_email", {
         accountId: composeAccountId,
-        to: composeTo,
+        to,
+        cc,
+        bcc,
         subject: composeSubject,
         body: composeBody,
+        attachments,
       });
       setShowCompose(false);
       pushToast("success", msg);
@@ -1847,7 +1999,17 @@ function App() {
     } finally {
       setComposeSending(false);
     }
-  }, [composeAccountId, composeTo, composeSubject, composeBody, pushToast]);
+  }, [
+    composeAccountId,
+    composeTo,
+    composeCc,
+    composeBcc,
+    composeSubject,
+    composeBody,
+    composeAttachments,
+    composeAttachmentBytes,
+    pushToast,
+  ]);
 
   // Switching account (sidebar row or top dropdown) navigates to that
   // account's inbox list — closing any open message, even one loaded from
@@ -2904,16 +3066,56 @@ function App() {
               </select>
             </label>
 
-            <label>
-              To
-              <input
-                type="email"
-                value={composeTo}
-                onChange={(e) => setComposeTo(e.currentTarget.value)}
-                placeholder="name@example.com"
-                required
-              />
-            </label>
+            <div className="compose-recipient-row">
+              <label>
+                To
+                <input
+                  type="text"
+                  value={composeTo}
+                  onChange={(e) => setComposeTo(e.currentTarget.value)}
+                  placeholder="name@example.com, another@example.com"
+                  autoComplete="off"
+                  spellCheck={false}
+                  required
+                />
+              </label>
+              <button
+                type="button"
+                className="btn small compose-cc-toggle"
+                onClick={() => setShowComposeCcBcc((visible) => !visible)}
+                aria-expanded={showComposeCcBcc}
+              >
+                {showComposeCcBcc ? "Hide Cc/Bcc" : "Cc / Bcc"}
+              </button>
+            </div>
+
+            {showComposeCcBcc && (
+              <>
+                <label>
+                  Cc
+                  <input
+                    type="text"
+                    value={composeCc}
+                    onChange={(e) => setComposeCc(e.currentTarget.value)}
+                    placeholder="Separate addresses with commas"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
+
+                <label>
+                  Bcc
+                  <input
+                    type="text"
+                    value={composeBcc}
+                    onChange={(e) => setComposeBcc(e.currentTarget.value)}
+                    placeholder="Separate addresses with commas"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
+              </>
+            )}
 
             <label>
               Subject
@@ -2934,6 +3136,67 @@ function App() {
               />
             </label>
 
+            <div className="compose-attachments">
+              <div className="compose-attachment-bar">
+                <button
+                  type="button"
+                  className="btn small compose-attach-btn"
+                  onClick={() => composeFileInputRef.current?.click()}
+                  disabled={composeSending}
+                >
+                  <PaperclipIcon />
+                  Attach files
+                </button>
+                <span className="compose-attachment-budget">
+                  {composeAttachments.length > 0
+                    ? `${formatSize(composeAttachmentBytes)} of 12 MB attached`
+                    : "Up to 12 MB total"}
+                </span>
+                <input
+                  ref={composeFileInputRef}
+                  type="file"
+                  multiple
+                  hidden
+                  aria-label="Attach files"
+                  onChange={(e) => {
+                    pickComposeAttachments(e.currentTarget.files);
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </div>
+
+              {composeAttachments.length > 0 && (
+                <ul className="compose-attachment-list">
+                  {composeAttachments.map(({ key, file }) => (
+                    <li key={key} className="compose-attachment-item">
+                      <PaperclipIcon />
+                      <span className="compose-attachment-name" title={file.name}>
+                        {file.name}
+                      </span>
+                      <span className="compose-attachment-size">
+                        {formatSize(file.size)}
+                      </span>
+                      <button
+                        type="button"
+                        className="compose-attachment-remove"
+                        onClick={() => removeComposeAttachment(key)}
+                        disabled={composeSending}
+                        aria-label={`Remove ${file.name}`}
+                      >
+                        ✕
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {composeAttachmentError && (
+                <div className="compose-attachment-error" role="alert">
+                  {composeAttachmentError}
+                </div>
+              )}
+            </div>
+
             {composeError && (
               <div className="inbox-error" role="alert">
                 <pre>{composeError}</pre>
@@ -2952,7 +3215,12 @@ function App() {
               <button
                 type="submit"
                 className="btn accent-btn"
-                disabled={composeSending || !composeTo.trim()}
+                disabled={
+                  composeSending ||
+                  !composeTo.trim() ||
+                  !composeSubject.trim() ||
+                  !composeBody.trim()
+                }
               >
                 {composeSending ? "Sending…" : "Send"}
               </button>
