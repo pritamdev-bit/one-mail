@@ -1753,19 +1753,41 @@ function App() {
   }, []);
 
   // Notification click: the backend focused the window and emitted the
-  // message id — open it directly, wherever it lives.
+  // message id — open it directly, wherever it lives. A click that arrives
+  // before this listener exists (cold start via the onemail: protocol) is
+  // parked in the backend; drain it once the listener is live. Draining on
+  // focus too covers a click that landed while the webview was asleep.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenOpen: (() => void) | undefined;
+    let unlistenFocus: (() => void) | undefined;
     let cancelled = false;
+    const drain = () => {
+      void invoke<number | null>("take_pending_open_message")
+        .then((id) => {
+          if (!cancelled && id !== null) void loadDetailById(id);
+        })
+        .catch(() => {});
+    };
     void listen<number>("open-message", (event) => {
       void loadDetailById(event.payload);
+      // Clear the parked id so a later remount doesn't reopen it.
+      void invoke("take_pending_open_message").catch(() => {});
     }).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
+      unlistenOpen = fn;
+      drain();
+    });
+    void listen("app-focused", drain).then((fn) => {
       if (cancelled) fn();
-      else unlisten = fn;
+      else unlistenFocus = fn;
     });
     return () => {
       cancelled = true;
-      unlisten?.();
+      unlistenOpen?.();
+      unlistenFocus?.();
     };
   }, [loadDetailById]);
 

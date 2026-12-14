@@ -393,6 +393,18 @@ struct AppState {
     close_to_tray: Mutex<bool>,
 }
 
+/// A message id from a notification click that arrived before the webview
+/// could handle it (cold start via the `onemail:` protocol, or a click while
+/// the frontend was still loading). The frontend drains this on mount.
+struct PendingOpen {
+    message_id: Mutex<Option<i64>>,
+}
+
+#[tauri::command]
+fn take_pending_open_message(state: tauri::State<'_, PendingOpen>) -> Option<i64> {
+    state.message_id.lock().ok().and_then(|mut slot| slot.take())
+}
+
 /// Tray icon handle (for tooltip updates from the backend badge path).
 struct TrayState {
     icon: Mutex<Option<tauri::tray::TrayIcon>>,
@@ -3945,6 +3957,7 @@ async fn maybe_notify_new_mail(
     session: Option<&mut async_imap::Session<TlsStream>>,
 ) {
     use tauri::Manager as _;
+    #[cfg(not(windows))]
     use tauri_plugin_notification::NotificationExt as _;
 
     let notice = {
@@ -4004,27 +4017,195 @@ async fn maybe_notify_new_mail(
         }
     }
 
-    let notification = app.notification().builder();
-    let notification = if notice.count == 1 {
-        notification
-            .title(format!("New mail from {}", notice.sender))
-            .body(notice.subject.clone())
-            .extra("messageId", notice.newest_id)
+    let (title, body) = if notice.count == 1 {
+        (
+            format!("New mail from {}", notice.sender),
+            notice.subject.clone(),
+        )
     } else {
-        notification
-            .title(format!("{} new messages", notice.count))
-            .body(format!(
-                "Latest from {}: {}",
-                notice.sender, notice.subject
-            ))
+        (
+            format!("{} new messages", notice.count),
+            format!("Latest from {}: {}", notice.sender, notice.subject),
+        )
+    };
+
+    #[cfg(windows)]
+    {
+        if let Err(e) = show_windows_toast(&title, &body, notice.newest_id, otp_code.as_deref()) {
+            eprintln!("[notify] account {} toast failed: {e}", account.id);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let notification = app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
             .extra("messageId", notice.newest_id)
+            .sound(notification_sound());
+        let notification = match otp_code {
+            Some(code) => notification.action_type_id("otp").extra("code", code),
+            None => notification,
+        };
+        if let Err(e) = notification.show() {
+            eprintln!("[notify] account {} toast failed: {e}", account.id);
+        }
+    }
+}
+
+/// Sound name for the plugin path (Windows uses its own toast builder).
+#[cfg(not(windows))]
+fn notification_sound() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Glass"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "message-new-email"
+    }
+}
+
+#[cfg(windows)]
+static TOAST_ICON_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(windows)]
+fn toast_file_uri(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let mut out = String::from("file:///");
+    for byte in path.trim_start_matches('/').bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/'
+            | b':' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_toast_xml(
+    title: &str,
+    body: &str,
+    message_id: i64,
+    otp_code: Option<&str>,
+) -> String {
+    let icon = TOAST_ICON_PATH
+        .get()
+        .map(|path| {
+            format!(
+                r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#,
+                xml_escape(&toast_file_uri(path))
+            )
+        })
+        .unwrap_or_default();
+    let actions = otp_code
+        .map(|code| {
+            format!(
+                r#"<actions><action content="Copy code" arguments="onemail://copy-code?code={}" activationType="protocol"/></actions>"#,
+                xml_escape(code)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<toast launch="onemail://open?messageId={message_id}" activationType="protocol"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{icon}</binding></visual><audio src="ms-winsoundevent:Notification.Mail"/>{actions}</toast>"#,
+        xml_escape(title),
+        xml_escape(body)
+    )
+}
+
+/// Shows a Windows toast with a `launch` URI. Unlike the plugin's toast
+/// (which only reports clicks while the banner is on screen), protocol
+/// activation also works for a toast clicked later in the Action Center:
+/// Windows starts the registered `onemail:` handler, the single-instance
+/// plugin forwards its argv to this process, and `handle_activation` opens
+/// the message.
+#[cfg(windows)]
+fn show_windows_toast(
+    title: &str,
+    body: &str,
+    message_id: i64,
+    otp_code: Option<&str>,
+) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+
+    let xml = windows_toast_xml(title, body, message_id, otp_code);
+    let doc = XmlDocument::new().map_err(|e| e.to_string())?;
+    doc.LoadXml(&HSTRING::from(xml)).map_err(|e| e.to_string())?;
+    let toast = ToastNotification::CreateToastNotification(&doc).map_err(|e| e.to_string())?;
+    let notifier =
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("com.local.onemail"))
+            .map_err(|e| e.to_string())?;
+    notifier.Show(&toast).map_err(|e| e.to_string())
+}
+
+/// A notification activation carried by an `onemail:` URI.
+#[derive(Debug, PartialEq)]
+enum Activation {
+    OpenMessage(i64),
+    CopyCode(String),
+}
+
+fn parse_activation(uri: &str) -> Option<Activation> {
+    let rest = uri.strip_prefix("onemail://")?;
+    let (route, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let route = route.trim_end_matches('/');
+    let param = |name: &str| -> Option<String> {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| value.to_string())
+        })
     };
-    let notification = match otp_code {
-        Some(code) => notification.action_type_id("otp").extra("code", code),
-        None => notification,
-    };
-    if let Err(e) = notification.show() {
-        eprintln!("[notify] account {} toast failed: {e}", account.id);
+    match route {
+        "open" => Some(Activation::OpenMessage(param("messageId")?.parse().ok()?)),
+        "copy-code" => Some(Activation::CopyCode(param("code")?)),
+        _ => None,
+    }
+}
+
+/// Handles `onemail://open?messageId=…` / `onemail://copy-code?code=…`
+/// activations from a toast click (Windows protocol activation).
+fn handle_activation(app: &tauri::AppHandle, uri: &str) {
+    use tauri::Emitter as _;
+    use tauri::Manager as _;
+
+    match parse_activation(uri) {
+        Some(Activation::OpenMessage(id)) => {
+            if let Some(state) = app.try_state::<PendingOpen>() {
+                if let Ok(mut slot) = state.message_id.lock() {
+                    *slot = Some(id);
+                }
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let _ = app.emit("open-message", id);
+        }
+        Some(Activation::CopyCode(code)) => {
+            match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(code.clone())) {
+                Ok(()) => {
+                    eprintln!("[notify] copied OTP code to clipboard");
+                    let _ = app.emit("otp-copied", code);
+                }
+                Err(e) => eprintln!("[notify] clipboard copy failed: {e}"),
+            }
+        }
+        None => {}
     }
 }
 
@@ -5436,6 +5617,44 @@ mod tests {
     }
 
     #[test]
+    fn activation_uris_parse() {
+        use super::{parse_activation, Activation};
+
+        assert_eq!(
+            parse_activation("onemail://open?messageId=123"),
+            Some(Activation::OpenMessage(123))
+        );
+        assert_eq!(
+            parse_activation("onemail://open/?messageId=42"),
+            Some(Activation::OpenMessage(42))
+        );
+        assert_eq!(
+            parse_activation("onemail://copy-code?code=654321"),
+            Some(Activation::CopyCode("654321".into()))
+        );
+        assert_eq!(parse_activation("onemail://open"), None);
+        assert_eq!(parse_activation("https://example.com"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_toast_xml_has_launch_sound_and_action() {
+        use super::{toast_file_uri, windows_toast_xml};
+
+        assert_eq!(
+            toast_file_uri(r"C:\Users\A B\icon.png"),
+            "file:///C:/Users/A%20B/icon.png"
+        );
+        let xml = windows_toast_xml("New mail from A & B", "Subject <x>", 77, Some("123456"));
+        assert!(xml.contains(r#"launch="onemail://open?messageId=77""#));
+        assert!(xml.contains(r#"activationType="protocol""#));
+        assert!(xml.contains(r#"src="ms-winsoundevent:Notification.Mail""#));
+        assert!(xml.contains(r#"arguments="onemail://copy-code?code=123456""#));
+        assert!(xml.contains("A &amp; B"));
+        assert!(xml.contains("Subject &lt;x&gt;"));
+    }
+
+    #[test]
     fn badge_overlay_renders_disc_number_and_transparent_corner() {
         let px = super::badge_rgba(3);
         assert_eq!(px.len(), 48 * 48 * 4);
@@ -5632,6 +5851,49 @@ fn disable_power_throttling() {
     }
 }
 
+/// Registers the `onemail:` protocol so toast clicks (including from the
+/// Action Center) launch the app with the activation URI. Windows only
+/// reports in-process toast clicks while the toast is on screen, so the
+/// protocol route is what makes Action Center clicks open the message.
+#[cfg(windows)]
+fn register_toast_protocol(exe: &std::path::Path) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::*;
+    unsafe {
+        let set_sz = |hk: HKEY, name: &str, value: &str| {
+            let wide: Vec<u16> = value.encode_utf16().chain([0]).collect();
+            let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let name_wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let _ = RegSetValueExW(
+                hk,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                REG_SZ,
+                Some(&bytes),
+            );
+        };
+        let mut hk = HKEY::default();
+        let subkey: Vec<u16> = r"SOFTWARE\Classes\onemail"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hk).is_ok() {
+            set_sz(hk, "", "URL:One Mail");
+            set_sz(hk, "URL Protocol", "");
+            let _ = RegCloseKey(hk);
+        }
+        let mut cmd = HKEY::default();
+        let subkey: Vec<u16> = r"SOFTWARE\Classes\onemail\shell\open\command"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut cmd).is_ok() {
+            set_sz(cmd, "", &format!("\"{}\" \"%1\"", exe.display()));
+            let _ = RegCloseKey(cmd);
+        }
+    }
+}
+
 /// Windows toast identity: unpackaged apps only get their name/icon in
 /// notifications when a Start Menu shortcut carrying our AppUserModelID
 /// exists (otherwise notify-rust falls back to a PowerShell-attributed
@@ -5709,6 +5971,9 @@ fn ensure_notification_identity() {
                     if stale {
                         let _ = std::fs::write(&icon_path, bytes);
                     }
+                    if icon_path.exists() {
+                        let _ = TOAST_ICON_PATH.set(icon_path.to_string_lossy().into_owned());
+                    }
                     // Drop the unversioned file written by 1.0.4 and older.
                     let legacy = dir.join("toast-icon.png");
                     if legacy != icon_path {
@@ -5738,6 +6003,7 @@ fn ensure_notification_identity() {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
+        register_toast_protocol(&exe);
 
         let _ = windows::Win32::System::Com::CoInitializeEx(
             None,
@@ -5842,12 +6108,15 @@ pub fn run() {
         // Single-instance first: a second launch focuses the running
         // (possibly tray-hidden) window instead of spawning a duplicate
         // process with competing IDLE watchers and DB locks.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             use tauri::Manager as _;
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
+            }
+            if let Some(uri) = argv.iter().find(|arg| arg.starts_with("onemail:")) {
+                handle_activation(app, uri);
             }
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -5970,6 +6239,15 @@ pub fn run() {
             app.manage(NotifyState {
                 lock: tokio::sync::Mutex::new(()),
             });
+            app.manage(PendingOpen {
+                message_id: Mutex::new(None),
+            });
+            // Cold start from a toast click: Windows launched us through the
+            // `onemail:` protocol, so the URI is in our own argv. Store it for
+            // the webview (which is not listening yet) to drain on mount.
+            if let Some(uri) = std::env::args().find(|arg| arg.starts_with("onemail:")) {
+                handle_activation(app.handle(), &uri);
+            }
             // Force the window (title bar / Alt+Tab / taskbar) to use the
             // bundled real app icon instead of any dev/exe-resource default.
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -6166,6 +6444,7 @@ pub fn run() {
             set_message_flagged,
             move_message,
             start_live_watchers,
+            take_pending_open_message,
             set_taskbar_badge,
             get_app_version,
             get_close_to_tray,
