@@ -1033,6 +1033,11 @@ struct WatchState {
     started: Mutex<std::collections::HashSet<i64>>,
 }
 
+/// Serializes notification cursor check+advance across concurrent sync paths.
+struct NotifyState {
+    lock: tokio::sync::Mutex<()>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Account {
@@ -2825,47 +2830,52 @@ async fn sync_all_accounts(
         match timeout_result {
             Ok(folder_datas) => {
                 let fetched_total: usize = count_new_headers(&folder_datas, &cached_uids);
-                let conn = db.conn.lock().map_err(|e| e.to_string())?;
                 let mut inbox_last = last_uids
                     .get("INBOX")
                     .map(|(_, l)| *l)
                     .unwrap_or(0);
                 let mut apply_error: Option<String> = None;
-                for data in &folder_datas {
-                    match apply_sync_to_cache(
-                        &conn,
-                        account,
-                        &data.mailbox_name,
-                        &data.folder,
-                        data.uid_validity,
-                        data.exists,
-                        &data.headers,
-                        data.flagged_uids.as_ref(),
-                        data.server_uids.as_ref(),
-                    ) {
-                        Ok((_, new_last)) => {
-                            if data.folder == "inbox" {
-                                inbox_last = new_last;
+                {
+                    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+                    for data in &folder_datas {
+                        match apply_sync_to_cache(
+                            &conn,
+                            account,
+                            &data.mailbox_name,
+                            &data.folder,
+                            data.uid_validity,
+                            data.exists,
+                            &data.headers,
+                            data.flagged_uids.as_ref(),
+                            data.server_uids.as_ref(),
+                        ) {
+                            Ok((_, new_last)) => {
+                                if data.folder == "inbox" {
+                                    inbox_last = new_last;
+                                }
+                            }
+                            Err(e) => {
+                                apply_error = Some(e);
+                                break;
                             }
                         }
-                        Err(e) => {
-                            apply_error = Some(e);
-                            break;
-                        }
                     }
-                }
+                } // drop the DB lock before the notification query re-locks
                 match apply_error {
                     Some(e) => errors.push(AccountFetchError {
                         account_id: account.id,
                         email: account.email.clone(),
                         message: e,
                     }),
-                    None => synced.push(AccountSyncStatus {
-                        account_id: account.id,
-                        email: account.email.clone(),
-                        fetched: fetched_total,
-                        last_uid: inbox_last,
-                    }),
+                    None => {
+                        synced.push(AccountSyncStatus {
+                            account_id: account.id,
+                            email: account.email.clone(),
+                            fetched: fetched_total,
+                            last_uid: inbox_last,
+                        });
+                        maybe_notify_new_mail(&app, account, None).await;
+                    }
                 }
             }
             Err(e) => errors.push(AccountFetchError {
@@ -3020,12 +3030,17 @@ async fn refresh_all_progressively(
         };
 
         match timeout_result {
-            Ok((fetched, last)) => synced.push(AccountSyncStatus {
-                account_id: account.id,
-                email: account.email.clone(),
-                fetched,
-                last_uid: last,
-            }),
+            Ok((fetched, last)) => {
+                synced.push(AccountSyncStatus {
+                    account_id: account.id,
+                    email: account.email.clone(),
+                    fetched,
+                    last_uid: last,
+                });
+                // Startup and manual refresh notify too — the cursor makes
+                // the toast independent of which sync path cached the mail.
+                maybe_notify_new_mail(&app, account, None).await;
+            }
             Err(e) => errors.push(AccountFetchError {
                 account_id: account.id,
                 email: account.email.clone(),
@@ -3116,6 +3131,7 @@ async fn sync_account_inbox(
             )?;
         }
     } // drop the DB lock before refreshing the badge (it re-locks)
+    maybe_notify_new_mail(&app, &account, None).await;
     refresh_badge_from_cache(&app);
     Ok(fetched_total)
 }
@@ -3675,8 +3691,8 @@ async fn sync_inbox_with_session(
         reconcile,
     )
     .await?;
-    // "New" count for notifications: headers whose UID wasn't cached before
-    // (reconciling syncs also refetch the window — those aren't new mail).
+    // Headers this sync fetched (for the log). Notifications are decided by
+    // the per-account cursor in `maybe_notify_new_mail`, not by this count.
     let fetched: usize = datas
         .iter()
         .map(|d| {
@@ -3690,37 +3706,29 @@ async fn sync_inbox_with_session(
                 .count()
         })
         .sum();
-    // First sync of a freshly added account fetches the whole window —
-    // that's not "new mail" worth a toast (and races the initial sync).
-    let fetched = if cached_uids
-        .get("INBOX")
-        .map_or(true, |s| s.is_empty())
-        && fetched > 1
-    {
-        0
-    } else {
-        fetched
-    };
     eprintln!(
         "[idle] account {} sync snapshot cached_inbox={} fetched_new={}",
         account.id,
         cached_uids.get("INBOX").map_or(0, |s| s.len()),
         fetched
     );
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    for data in &datas {
-        apply_sync_to_cache(
-            &conn,
-            account,
-            &data.mailbox_name,
-            &data.folder,
-            data.uid_validity,
-            data.exists,
-            &data.headers,
-            data.flagged_uids.as_ref(),
-            data.server_uids.as_ref(),
-        )?;
-    }
+    {
+        let conn = db.conn.lock().map_err(|e| e.to_string())?;
+        for data in &datas {
+            apply_sync_to_cache(
+                &conn,
+                account,
+                &data.mailbox_name,
+                &data.folder,
+                data.uid_validity,
+                data.exists,
+                &data.headers,
+                data.flagged_uids.as_ref(),
+                data.server_uids.as_ref(),
+            )?;
+        }
+    } // drop the DB lock before the notification query re-locks
+    maybe_notify_new_mail(app, account, Some(session)).await;
     Ok(fetched)
 }
 
@@ -3809,106 +3817,215 @@ fn extract_otp_code(text: &str) -> Option<String> {
     best.map(|(_, code)| code)
 }
 
-/// Desktop notification for newly synced mail — backend-driven so it works
-/// while the window is minimized/asleep. Skipped when the window is focused
-/// (the list update + badge already say it all). Body shows the newest
-/// message's sender/subject from the cache.
-async fn notify_new_mail(
+/// What to show in a desktop toast for mail that arrived since the last one.
+struct NewMailNotice {
+    newest_id: i64,
+    newest_uid: i64,
+    sender: String,
+    subject: String,
+    count: usize,
+}
+
+/// Advances the per-account INBOX notification cursor and reports the mail
+/// it covered. The cursor lives in `meta` as `<uid_validity>:<last_uid>` so a
+/// restart neither re-notifies old mail nor misses mail that arrived while the
+/// app was closed. The first call for an account — or a UIDVALIDITY reset —
+/// only establishes a baseline, so existing unread mail never floods the user.
+fn take_new_mail_notice(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+) -> Result<Option<NewMailNotice>, String> {
+    use rusqlite::OptionalExtension as _;
+
+    let row = conn
+        .query_row(
+            "SELECT mb.id, mb.uid_validity, \
+             COALESCE((SELECT MAX(uid) FROM messages WHERE mailbox_id = mb.id), 0) \
+             FROM mailboxes mb WHERE mb.account_id = ?1 AND mb.folder = 'inbox' \
+             ORDER BY mb.id LIMIT 1",
+            rusqlite::params![account_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("query inbox notification source: {e}"))?;
+    let Some((mailbox_id, uid_validity, max_uid)) = row else {
+        return Ok(None);
+    };
+    let validity = uid_validity.unwrap_or(0);
+    let key = format!("notify_cursor:{account_id}");
+    let stored = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            rusqlite::params![&key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| format!("query notification cursor: {e}"))?;
+    let parsed = stored.as_deref().and_then(|value| {
+        let (validity, uid) = value.split_once(':')?;
+        Some((validity.parse::<i64>().ok()?, uid.parse::<i64>().ok()?))
+    });
+    let save = |last_uid: i64| -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![&key, format!("{validity}:{last_uid}")],
+        )
+        .map_err(|e| format!("save notification cursor: {e}"))?;
+        Ok(())
+    };
+    let Some((stored_validity, last_uid)) = parsed else {
+        save(max_uid)?;
+        return Ok(None);
+    };
+    // UIDVALIDITY reset (mailbox rebuilt) or a shrunken cache: rebaseline
+    // rather than trying to compare unrelated UID sequences.
+    if stored_validity != validity || last_uid > max_uid {
+        save(max_uid)?;
+        return Ok(None);
+    }
+    if max_uid <= last_uid {
+        return Ok(None);
+    }
+
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE mailbox_id = ?1 AND uid > ?2 \
+             AND is_read = 0",
+            rusqlite::params![mailbox_id, last_uid],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("count new inbox mail: {e}"))?;
+    let newest = conn
+        .query_row(
+            "SELECT id, uid, \
+             COALESCE(NULLIF(from_name, ''), NULLIF(from_addr, ''), 'Unknown sender'), \
+             COALESCE(NULLIF(subject, ''), '(no subject)') \
+             FROM messages WHERE mailbox_id = ?1 AND uid > ?2 AND is_read = 0 \
+             ORDER BY uid DESC LIMIT 1",
+            rusqlite::params![mailbox_id, last_uid],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("query newest new mail: {e}"))?;
+    save(max_uid)?;
+    let Some((newest_id, newest_uid, sender, subject)) = newest else {
+        return Ok(None);
+    };
+    Ok(Some(NewMailNotice {
+        newest_id,
+        newest_uid,
+        sender,
+        subject,
+        count: count.max(0) as usize,
+    }))
+}
+
+/// Desktop toast for newly synced INBOX mail. Cursor-based, so it is
+/// irrelevant which sync path (IDLE watcher, manual refresh, startup sync or
+/// the frontend's 2-minute safety poll) wrote the messages to the cache
+/// first. The cursor still advances while the window is focused so a toast
+/// never pops up later for mail the user already saw in the list.
+async fn maybe_notify_new_mail(
     app: &tauri::AppHandle,
     account: &Account,
-    fetched: usize,
-    session: &mut async_imap::Session<TlsStream>,
+    session: Option<&mut async_imap::Session<TlsStream>>,
 ) {
     use tauri::Manager as _;
     use tauri_plugin_notification::NotificationExt as _;
-    if fetched == 0 {
+
+    let notice = {
+        // Serialize check+advance so two concurrent syncs cannot both show a
+        // toast for the same new mail.
+        let notify_state = app.state::<NotifyState>();
+        let _guard = notify_state.lock.lock().await;
+        let db = app.state::<DbState>();
+        let conn = match db.conn.lock() {
+            Ok(conn) => conn,
+            Err(_) => return,
+        };
+        match take_new_mail_notice(&conn, account.id) {
+            Ok(notice) => notice,
+            Err(e) => {
+                eprintln!("[notify] account {} cursor error: {e}", account.id);
+                return;
+            }
+        }
+    };
+    let Some(notice) = notice else {
         return;
-    }
+    };
+
     let focused = app
         .get_webview_window("main")
         .and_then(|w| w.is_focused().ok())
         .unwrap_or(false);
+    eprintln!(
+        "[notify] account {} new={} focused={}",
+        account.id, notice.count, focused
+    );
     if focused {
         return;
     }
 
-    // (id, uid, sender, subject) of the newest INBOX message — the id rides
-    // along as notification extra data so a click can open this exact mail.
-    let newest: Option<(i64, i64, String, String)> = {
-        let db = app.state::<DbState>();
-        let conn = db.conn.lock().ok();
-        conn.and_then(|c| {
-            c.query_row(
-                "SELECT m.id, m.uid, COALESCE(NULLIF(m.from_name, ''), m.from_addr, 'Unknown sender'), \
-                 COALESCE(m.subject, '(no subject)') FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id \
-                 WHERE m.account_id = ?1 AND mb.folder = 'inbox' \
-                 ORDER BY (m.timestamp IS NULL) ASC, m.timestamp DESC, m.id DESC LIMIT 1",
-                rusqlite::params![account.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "Unknown sender".to_string()), r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "(no subject)".to_string()))),
-            )
-            .ok()
-        })
-    };
-
-    eprintln!(
-        "[notify] account {} fetched={} newest_found={}",
-        account.id,
-        fetched,
-        newest.is_some()
-    );
-
-    // OTP detection: subject first, then the fetched body (best-effort on
-    // the watcher session). A detected code adds a "Copy code" button whose
-    // payload is the code itself.
-    let otp_code: Option<String> = match &newest {
-        Some((_mid, uid, _sender, subject)) => {
-            let mut code = extract_otp_code(subject);
-            if code.is_none() {
-                let _ = session.select("INBOX").await;
-                if let Ok(stream) = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])").await {
-                    if let Ok(fetches) = stream.try_collect::<Vec<_>>().await {
-                        if let Some(bytes) =
-                            fetches.first().and_then(|f| f.body())
-                        {
-                            if let Ok(parsed) = parse_full_message(bytes) {
-                                if let Some(body) = &parsed.body_text {
-                                    code = extract_otp_code(body);
-                                }
+    // OTP detection: subject first, then the fetched body (best-effort on the
+    // watcher session; paths without a session only use the subject).
+    let mut otp_code = extract_otp_code(&notice.subject);
+    if otp_code.is_none() {
+        if let Some(session) = session {
+            let _ = session.select("INBOX").await;
+            if let Ok(stream) = session
+                .uid_fetch(notice.newest_uid.to_string(), "(BODY.PEEK[])")
+                .await
+            {
+                if let Ok(fetches) = stream.try_collect::<Vec<_>>().await {
+                    if let Some(bytes) = fetches.first().and_then(|f| f.body()) {
+                        if let Ok(parsed) = parse_full_message(bytes) {
+                            if let Some(body) = &parsed.body_text {
+                                otp_code = extract_otp_code(body);
                             }
                         }
                     }
                 }
             }
-            code
         }
-        None => None,
-    };
+    }
 
     let notification = app.notification().builder();
-    let notification = if fetched == 1 {
-        match &newest {
-            Some((mid, _uid, sender, subject)) => notification
-                .title(format!("New mail from {sender}"))
-                .body(subject.clone())
-                .extra("messageId", *mid),
-            None => notification.title("New mail").body("1 new message"),
-        }
+    let notification = if notice.count == 1 {
+        notification
+            .title(format!("New mail from {}", notice.sender))
+            .body(notice.subject.clone())
+            .extra("messageId", notice.newest_id)
     } else {
-        match &newest {
-            Some((mid, _uid, sender, subject)) => notification
-                .title(format!("{fetched} new messages"))
-                .body(format!("Latest from {sender}: {subject}"))
-                .extra("messageId", *mid),
-            None => notification
-                .title(format!("{fetched} new messages"))
-                .body(account.email.clone()),
-        }
+        notification
+            .title(format!("{} new messages", notice.count))
+            .body(format!(
+                "Latest from {}: {}",
+                notice.sender, notice.subject
+            ))
+            .extra("messageId", notice.newest_id)
     };
     let notification = match otp_code {
         Some(code) => notification.action_type_id("otp").extra("code", code),
         None => notification,
     };
-    let _ = notification.show();
+    if let Err(e) = notification.show() {
+        eprintln!("[notify] account {} toast failed: {e}", account.id);
+    }
 }
 
 async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<(), String> {
@@ -3938,7 +4055,7 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
             // Reconcile (deletions/read-state) every 2nd poll (~2 min);
             // light delta syncs in between.
             match sync_inbox_with_session(app, account, &mut session, tick % 2 == 0).await {
-                Ok(n) => notify_new_mail(app, account, n, &mut session).await,
+                Ok(_) => {}
                 Err(e) => eprintln!("[idle] account {} poll sync failed: {e}", account.id),
             }
             refresh_badge_from_cache(app);
@@ -3981,7 +4098,6 @@ async fn watch_once_idle(app: &tauri::AppHandle, account: &Account) -> Result<()
                             "[idle] account {} synced {n} new on existing session",
                             account.id
                         );
-                        notify_new_mail(app, account, n, &mut session).await;
                     }
                     Err(e) => {
                         eprintln!("[idle] account {} session sync failed: {e}", account.id)
@@ -5190,6 +5306,136 @@ mod tests {
     }
 
     #[test]
+    fn notification_cursor_baselines_then_reports_only_new_mail() {
+        use super::{
+            apply_sync_to_cache, take_new_mail_notice, Account, FetchedHeader, ACCOUNTS_SCHEMA,
+        };
+
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
+        conn.execute_batch(ACCOUNTS_SCHEMA).expect("create schema");
+        conn.execute(
+            "INSERT INTO accounts (id, provider, email, display_name, imap_host, imap_port, \
+             imap_security, smtp_host, smtp_port, smtp_security, imap_username, smtp_username, \
+             preset_variant, auth_type, color) VALUES (7, 'gmail', 'a@example.com', '', \
+             'imap.gmail.com', 993, 'implicit-tls', 'smtp.gmail.com', 587, 'starttls', \
+             'a@example.com', 'a@example.com', 'gmail', 'oauth2', '#EA4335')",
+            [],
+        )
+        .expect("insert test account row");
+
+        let account = Account {
+            id: 7,
+            provider: "gmail".into(),
+            email: "a@example.com".into(),
+            display_name: String::new(),
+            imap_host: "imap.gmail.com".into(),
+            imap_port: 993,
+            imap_security: "implicit-tls".into(),
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_port: 587,
+            smtp_security: "starttls".into(),
+            imap_username: "a@example.com".into(),
+            smtp_username: "a@example.com".into(),
+            preset_variant: "gmail".into(),
+            auth_type: "oauth2".into(),
+            color: "#EA4335".into(),
+        };
+        let header = |uid: u32, subject: &str| FetchedHeader {
+            uid,
+            subject: subject.into(),
+            from_name: Some("Sender".into()),
+            from_addr: Some("sender@example.com".into()),
+            message_id: Some(format!("m{uid}@example.com")),
+            date: None,
+            timestamp: Some(uid as i64),
+            unread: true,
+            flagged: false,
+            flagged_only: false,
+        };
+
+        apply_sync_to_cache(
+            &conn,
+            &account,
+            "INBOX",
+            "inbox",
+            Some(111),
+            2,
+            &[header(10, "Old"), header(11, "Older")],
+            None,
+            None,
+        )
+        .expect("apply baseline sync");
+        // First call only records the baseline: existing unread mail must
+        // not flood the user on the first launch after an update.
+        assert!(take_new_mail_notice(&conn, 7)
+            .expect("baseline notice")
+            .is_none());
+        assert!(take_new_mail_notice(&conn, 7)
+            .expect("repeat notice")
+            .is_none());
+
+        apply_sync_to_cache(
+            &conn,
+            &account,
+            "INBOX",
+            "inbox",
+            Some(111),
+            4,
+            &[header(12, "Fresh one"), header(13, "Fresh two")],
+            None,
+            None,
+        )
+        .expect("apply new mail");
+        let notice = take_new_mail_notice(&conn, 7)
+            .expect("notice for new mail")
+            .expect("new mail must produce a notice");
+        assert_eq!(notice.count, 2);
+        assert_eq!(notice.newest_uid, 13);
+        assert_eq!(notice.sender, "Sender");
+        assert_eq!(notice.subject, "Fresh two");
+        // Advancing the cursor prevents duplicate toasts from concurrent
+        // sync paths (IDLE watcher, silent poll, mail-changed targeted sync).
+        assert!(take_new_mail_notice(&conn, 7)
+            .expect("second notice")
+            .is_none());
+
+        // A UIDVALIDITY reset rebaselines instead of comparing unrelated
+        // UID sequences, then the next arrival notifies again.
+        apply_sync_to_cache(
+            &conn,
+            &account,
+            "INBOX",
+            "inbox",
+            Some(222),
+            1,
+            &[header(20, "Rebuilt")],
+            None,
+            None,
+        )
+        .expect("apply uidvalidity reset");
+        assert!(take_new_mail_notice(&conn, 7)
+            .expect("rebaseline notice")
+            .is_none());
+        apply_sync_to_cache(
+            &conn,
+            &account,
+            "INBOX",
+            "inbox",
+            Some(222),
+            2,
+            &[header(21, "After rebuild")],
+            None,
+            None,
+        )
+        .expect("apply after reset");
+        let notice = take_new_mail_notice(&conn, 7)
+            .expect("notice after reset")
+            .expect("mail after UIDVALIDITY reset must notify");
+        assert_eq!(notice.count, 1);
+        assert_eq!(notice.newest_uid, 21);
+    }
+
+    #[test]
     fn badge_overlay_renders_disc_number_and_transparent_corner() {
         let px = super::badge_rgba(3);
         assert_eq!(px.len(), 48 * 48 * 4);
@@ -5721,6 +5967,9 @@ pub fn run() {
             app.manage(WatchState {
                 started: Mutex::new(std::collections::HashSet::new()),
             });
+            app.manage(NotifyState {
+                lock: tokio::sync::Mutex::new(()),
+            });
             // Force the window (title bar / Alt+Tab / taskbar) to use the
             // bundled real app icon instead of any dev/exe-resource default.
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -5732,17 +5981,23 @@ pub fn run() {
             // message (id in toast extra); "Copy code" button -> clipboard.
             {
                 use tauri_plugin_notification::NotificationExt as _;
-                let _ = app.notification().register_action_types(vec![
-                    tauri_plugin_notification::ActionType::builder("otp")
-                        .actions(vec![
-                            tauri_plugin_notification::Action::builder(
-                                "copy-code",
-                                "Copy code",
-                            )
-                            .build(),
+                if let Err(e) =
+                    app.notification()
+                        .register_action_types(vec![
+                            tauri_plugin_notification::ActionType::builder("otp")
+                                .actions(vec![
+                                    tauri_plugin_notification::Action::builder(
+                                        "copy-code",
+                                        "Copy code",
+                                    )
+                                    .build(),
+                                ])
+                                .build(),
                         ])
-                        .build(),
-                ]);
+                {
+                    // Not fatal: toasts still show, just without the button.
+                    eprintln!("[notify] action type registration failed: {e}");
+                }
                 let handle = app.handle().clone();
                 let _ = app.notification().on_action(move |performed| {
                     use tauri::Emitter as _;
