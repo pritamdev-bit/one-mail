@@ -41,10 +41,10 @@ npm install
 npm run tauri dev
 ```
 
-### Windows installer (v1.0.17)
+### Windows installer (v1.0.18)
 
 `npm run tauri build` produces a per-user NSIS installer at
-`src-tauri/target/release/bundle/nsis/One Mail_1.0.17_x64-setup.exe`.
+`src-tauri/target/release/bundle/nsis/One Mail_1.0.18_x64-setup.exe`.
 It is **unsigned**, so SmartScreen may warn about an unknown publisher
 ("More info → Run anyway") until code signing is set up. Installed data
 (SQLite cache) lives in `%APPDATA%\com.local.onemail\`; account secrets stay
@@ -81,7 +81,7 @@ WEBKIT_DISABLE_DMABUF_RENDERER=1 one-mail
 For the AppImage:
 
 ```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.17_amd64.AppImage
+WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.18_amd64.AppImage
 ```
 
 To make it permanent for menu launches, add
@@ -108,7 +108,7 @@ npm run tauri build
 ```
 
 Windows and Linux releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
-on a version tag (`git tag v1.0.17 && git push origin v1.0.17`). The updater in
+on a version tag (`git tag v1.0.18 && git push origin v1.0.18`). The updater in
 Settings checks the latest GitHub release; Linux `.deb`/`.rpm` installs are
 updated through the package manager. macOS is not built.
 
@@ -120,6 +120,8 @@ Gmail accounts use Google sign-in — there are no Gmail app passwords. One-time
 2. Configure the **OAuth consent screen** (External; add scope `https://mail.google.com/`; add your Google account(s) as test users).
 3. Create an **OAuth client ID** of type **Desktop app** and copy its ID/secret into a local `dev-config.toml` (copy the example file; it and the generated `dev-oauth.json` are git-ignored), along with your email.
 4. In One Mail: **+ Add account → Gmail → Sign in with Google**, approve in the browser, then **Add account**. The refresh token is stored in your OS keychain.
+
+> **Testing-mode expiry:** while the OAuth consent screen's publishing status is **Testing**, Google expires refresh tokens after 7 days. One Mail detects the revoked token and shows a **Reconnect** button in the sync error banner; reconnecting renews access for another 7 days without losing the account or cached mail. Publish the OAuth app to remove the 7-day limit.
 
 ### Zoho Mail
 

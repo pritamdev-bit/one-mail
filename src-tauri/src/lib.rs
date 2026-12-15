@@ -569,6 +569,8 @@ async fn begin_google_sign_in(state: tauri::State<'_, AppState>) -> Result<Strin
 async fn complete_google_sign_in(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
+    db: tauri::State<'_, DbState>,
+    account_id: Option<i64>,
 ) -> Result<String, String> {
     use tauri::Manager as _;
     let cfg = load_gmail_config()?;
@@ -625,6 +627,47 @@ async fn complete_google_sign_in(
         _ => None,
     };
 
+    // Reconnecting an existing account: replace that account's keychain
+    // secret in place. This is what the "Reconnect" button uses after a
+    // revoked/expired refresh token (Google test mode expires them every
+    // 7 days), so the account keeps its id, cache, and settings.
+    if let Some(id) = account_id {
+        let account = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                &format!("{ACCOUNT_SELECT} WHERE id = ?1"),
+                rusqlite::params![id],
+                account_from_row,
+            )
+            .map_err(|e| format!("account not found: {e}"))?
+        };
+        if account.auth_type != "oauth2" || account.provider != "gmail" {
+            return Err("This account does not use Google sign-in.".to_string());
+        }
+        let signed_in = fetched_email.clone().ok_or_else(|| {
+            "Google did not report which account signed in. Try reconnecting again."
+                .to_string()
+        })?;
+        if !signed_in.eq_ignore_ascii_case(&account.email) {
+            return Err(format!(
+                "You signed in as {signed_in}, but the account being reconnected is {}. \
+                 Sign in again and choose {} in Google's account picker.",
+                account.email, account.email
+            ));
+        }
+        store_secret(id, &refresh_token)?;
+        eprintln!(
+            "[oauth] reconnected Google account {} ({})",
+            id, account.email
+        );
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        return Ok(signed_in);
+    }
+
     save_stored_token(
         &cfg,
         &StoredToken {
@@ -673,6 +716,8 @@ async fn begin_outlook_sign_in(state: tauri::State<'_, AppState>) -> Result<Stri
 async fn complete_outlook_sign_in(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
+    db: tauri::State<'_, DbState>,
+    account_id: Option<i64>,
 ) -> Result<String, String> {
     use tauri::Manager as _;
     let cfg = load_outlook_config()?;
@@ -714,6 +759,48 @@ async fn complete_outlook_sign_in(
         .as_deref()
         .and_then(jwt_claim_email)
         .unwrap_or_default();
+
+    // Reconnecting an existing Outlook account: update its keychain secret
+    // in place (same flow as Google's Reconnect), keeping the account row
+    // and cached mail intact.
+    if let Some(id) = account_id {
+        let account = {
+            let conn = db.conn.lock().map_err(|e| e.to_string())?;
+            conn.query_row(
+                &format!("{ACCOUNT_SELECT} WHERE id = ?1"),
+                rusqlite::params![id],
+                account_from_row,
+            )
+            .map_err(|e| format!("account not found: {e}"))?
+        };
+        if account.auth_type != "oauth2" || account.provider != "outlook" {
+            return Err("This account does not use Microsoft sign-in.".to_string());
+        }
+        if email.is_empty() {
+            return Err(
+                "Microsoft did not report which account signed in. Try reconnecting again."
+                    .to_string(),
+            );
+        }
+        if !email.eq_ignore_ascii_case(&account.email) {
+            return Err(format!(
+                "You signed in as {email}, but the account being reconnected is {}. \
+                 Sign in again and choose {} in Microsoft's account picker.",
+                account.email, account.email
+            ));
+        }
+        store_secret(id, &refresh_token)?;
+        eprintln!(
+            "[oauth] reconnected Microsoft account {} ({})",
+            id, account.email
+        );
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        return Ok(email);
+    }
 
     save_outlook_stored_token(
         &cfg,
@@ -1764,6 +1851,37 @@ struct AccountFetchError {
     account_id: i64,
     email: String,
     message: String,
+    /// True when the provider rejected the stored OAuth refresh token, so the
+    /// UI can offer "Reconnect" instead of showing an unfixable raw error.
+    needs_reauth: bool,
+}
+
+impl AccountFetchError {
+    fn new(account: &Account, message: String) -> Self {
+        let needs_reauth =
+            account.auth_type == "oauth2" && is_revoked_token_error(&message);
+        Self {
+            account_id: account.id,
+            email: account.email.clone(),
+            message,
+            needs_reauth,
+        }
+    }
+}
+
+/// Recognizes provider responses that mean the refresh token was revoked or
+/// expired (including Google's 7-day test-mode expiry) rather than a
+/// transient network/server failure. Reconnecting is the only fix.
+fn is_revoked_token_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("invalid_grant")
+        || message.contains("invalid grant")
+        || message.contains("token has been expired or revoked")
+        || message.contains("refresh token has expired")
+        || message.contains("aadsts700082")
+        || message.contains("aadsts70000")
+        || message.contains("aadsts50173")
+        || message.contains("aadsts700003")
 }
 
 #[derive(Debug, Serialize)]
@@ -1864,22 +1982,14 @@ async fn fetch_all_headers(
         let secret = match get_secret(account.id) {
             Ok(s) => s,
             Err(e) => {
-                errors.push(AccountFetchError {
-                    account_id: account.id,
-                    email: account.email.clone(),
-                    message: e,
-                });
+                errors.push(AccountFetchError::new(account, e));
                 continue;
             }
         };
         let mut session = match account_imap_session(account, &secret).await {
             Ok(s) => s,
             Err(e) => {
-                errors.push(AccountFetchError {
-                    account_id: account.id,
-                    email: account.email.clone(),
-                    message: e,
-                });
+                errors.push(AccountFetchError::new(account, e));
                 continue;
             }
         };
@@ -1889,11 +1999,7 @@ async fn fetch_all_headers(
                 let _ = session.logout().await;
             }
             Err(e) => {
-                errors.push(AccountFetchError {
-                    account_id: account.id,
-                    email: account.email.clone(),
-                    message: e,
-                });
+                errors.push(AccountFetchError::new(account, e));
                 let _ = session.logout().await;
             }
         }
@@ -2773,11 +2879,7 @@ async fn sync_all_accounts(
         let secret = match get_secret(account.id) {
             Ok(s) => s,
             Err(e) => {
-                errors.push(AccountFetchError {
-                    account_id: account.id,
-                    email: account.email.clone(),
-                    message: e,
-                });
+                errors.push(AccountFetchError::new(account, e));
                 continue;
             }
         };
@@ -2791,11 +2893,7 @@ async fn sync_all_accounts(
             ) {
                 (Ok(states), Ok(uids), Ok(window)) => (states, uids, window),
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                    errors.push(AccountFetchError {
-                        account_id: account.id,
-                        email: account.email.clone(),
-                        message: e,
-                    });
+                    errors.push(AccountFetchError::new(account, e));
                     continue;
                 }
             }
@@ -2874,11 +2972,7 @@ async fn sync_all_accounts(
                     }
                 } // drop the DB lock before the notification query re-locks
                 match apply_error {
-                    Some(e) => errors.push(AccountFetchError {
-                        account_id: account.id,
-                        email: account.email.clone(),
-                        message: e,
-                    }),
+                    Some(e) => errors.push(AccountFetchError::new(account, e)),
                     None => {
                         synced.push(AccountSyncStatus {
                             account_id: account.id,
@@ -2890,11 +2984,7 @@ async fn sync_all_accounts(
                     }
                 }
             }
-            Err(e) => errors.push(AccountFetchError {
-                account_id: account.id,
-                email: account.email.clone(),
-                message: e,
-            }),
+            Err(e) => errors.push(AccountFetchError::new(account, e)),
         }
     }
 
@@ -2934,11 +3024,7 @@ async fn refresh_all_progressively(
         let secret = match get_secret(account.id) {
             Ok(s) => s,
             Err(e) => {
-                errors.push(AccountFetchError {
-                    account_id: account.id,
-                    email: account.email.clone(),
-                    message: e,
-                });
+                errors.push(AccountFetchError::new(account, e));
                 continue;
             }
         };
@@ -2951,11 +3037,7 @@ async fn refresh_all_progressively(
             ) {
                 (Ok(s), Ok(u), Ok(w)) => (s, u, w),
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                    errors.push(AccountFetchError {
-                        account_id: account.id,
-                        email: account.email.clone(),
-                        message: e,
-                    });
+                    errors.push(AccountFetchError::new(account, e));
                     continue;
                 }
             }
@@ -3053,11 +3135,7 @@ async fn refresh_all_progressively(
                 // the toast independent of which sync path cached the mail.
                 maybe_notify_new_mail(&app, account, None).await;
             }
-            Err(e) => errors.push(AccountFetchError {
-                account_id: account.id,
-                email: account.email.clone(),
-                message: e,
-            }),
+            Err(e) => errors.push(AccountFetchError::new(account, e)),
         }
     }
 
@@ -5295,6 +5373,50 @@ mod tests {
         assert_eq!(parsed[0].to_string(), "a@example.com");
         assert_eq!(parsed[1].to_string(), "b@example.com");
         assert_eq!(parsed[2].to_string(), "c@example.com");
+    }
+
+    #[test]
+    fn revoked_oauth_tokens_are_flagged_for_reconnect() {
+        use super::{is_revoked_token_error, Account, AccountFetchError};
+
+        assert!(is_revoked_token_error(
+            r#"refreshing Google access token: token endpoint returned 400 Bad Request: \
+               { "error": "invalid_grant", "error_description": "Token has been expired or revoked." }"#
+        ));
+        assert!(is_revoked_token_error(
+            "refreshing Microsoft access token: AADSTS700082: The refresh token has expired"
+        ));
+        assert!(!is_revoked_token_error("IMAP login failed: connection timed out"));
+
+        let oauth = Account {
+            id: 1,
+            provider: "gmail".to_string(),
+            email: "me@example.com".to_string(),
+            display_name: String::new(),
+            imap_host: "imap.gmail.com".to_string(),
+            imap_port: 993,
+            imap_security: "tls".to_string(),
+            smtp_host: "smtp.gmail.com".to_string(),
+            smtp_port: 465,
+            smtp_security: "tls".to_string(),
+            imap_username: "me@example.com".to_string(),
+            smtp_username: "me@example.com".to_string(),
+            preset_variant: "gmail".to_string(),
+            auth_type: "oauth2".to_string(),
+            color: "#EA4335".to_string(),
+        };
+        let error = AccountFetchError::new(
+            &oauth,
+            "refreshing Google access token: invalid_grant".to_string(),
+        );
+        assert!(error.needs_reauth);
+
+        let password = Account {
+            auth_type: "password".to_string(),
+            ..oauth
+        };
+        let error = AccountFetchError::new(&password, "invalid_grant".to_string());
+        assert!(!error.needs_reauth);
     }
 
     #[test]

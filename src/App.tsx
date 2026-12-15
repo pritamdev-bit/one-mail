@@ -114,6 +114,8 @@ interface AccountFetchError {
   accountId: number;
   email: string;
   message: string;
+  /** Provider revoked/expired the OAuth token — offer Reconnect. */
+  needsReauth: boolean;
 }
 
 interface AccountSyncStatus {
@@ -235,6 +237,12 @@ const PROVIDER_LABELS: Record<string, string> = {
   icloud: "iCloud Mail",
   yahoo: "Yahoo Mail",
 };
+
+/** OAuth command name for an account's provider. */
+function oauthCommand(provider: string, step: "begin" | "complete" | "cancel") {
+  const prefix = provider === "outlook" ? "outlook" : "google";
+  return `${step}_${prefix}_sign_in`;
+}
 
 // --- Inline SVG icons (stroke style, accent-colored via CSS currentColor) ---
 
@@ -804,6 +812,9 @@ function App() {
   // Read by the focus handler below without re-subscribing on every change.
   const fetchErrorsRef = useRef(fetchErrors);
   fetchErrorsRef.current = fetchErrors;
+  // Account currently in the browser OAuth reconnect flow ("Sign in again").
+  const [reauthAccountId, setReauthAccountId] = useState<number | null>(null);
+  const reauthInFlightRef = useRef(false);
   const lastFocusSyncRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -1569,6 +1580,10 @@ function App() {
   );
 
   const signIn = useCallback(async () => {
+    if (reauthInFlightRef.current) {
+      setError("Finish reconnecting the existing account first.");
+      return;
+    }
     const label = formProvider === "outlook" ? "Microsoft" : "Google";
     setSigningIn(true);
     setError(null);
@@ -1627,6 +1642,65 @@ function App() {
       // The pending complete_*_sign_in call reports the outcome.
     }
   }, [formProvider]);
+
+  // Reconnect an existing OAuth account (Gmail test-mode refresh tokens
+  // expire after 7 days; revoked tokens fail the same way). The backend
+  // verifies the signed-in address and replaces that account's keychain
+  // token in place, so no duplicate account or lost cache.
+  const reconnectAccount = useCallback(
+    async (accountId: number) => {
+      const account = accounts.find((a) => a.id === accountId);
+      if (!account || account.authType !== "oauth2") return;
+      if (reauthInFlightRef.current || signingIn || formBusy) return;
+      reauthInFlightRef.current = true;
+      setReauthAccountId(accountId);
+      setError(null);
+      const label = PROVIDER_LABELS[account.provider] ?? "Email";
+      setStatus(`Opening ${label} sign-in in your browser…`);
+      try {
+        const authUrl = await invoke<string>(
+          oauthCommand(account.provider, "begin"),
+        );
+        await openUrl(authUrl);
+        setStatus(
+          `Waiting for ${label} sign-in to complete in the browser…`,
+        );
+        await invoke<string>(oauthCommand(account.provider, "complete"), {
+          accountId,
+        });
+        setFetchErrors((prev) =>
+          prev.filter((e) => e.accountId !== accountId),
+        );
+        setStatus(`Reconnected ${account.email} — syncing…`);
+        await loadAll();
+      } catch (e) {
+        const msg = String(e);
+        if (msg.toLowerCase().includes("cancel")) {
+          setStatus(
+            "Sign-in cancelled. The account still needs reconnecting.",
+          );
+          setError(null);
+        } else {
+          setError(msg);
+          setStatus(null);
+        }
+      } finally {
+        reauthInFlightRef.current = false;
+        setReauthAccountId(null);
+      }
+    },
+    [accounts, loadAll, signingIn, formBusy],
+  );
+
+  const cancelReconnect = useCallback(async () => {
+    const account = accounts.find((a) => a.id === reauthAccountId);
+    if (!account) return;
+    try {
+      await invoke(oauthCommand(account.provider, "cancel"));
+    } catch {
+      // The pending complete_*_sign_in call reports the outcome.
+    }
+  }, [accounts, reauthAccountId]);
 
   async function act(label: string, fn: () => Promise<void>) {
     setFormBusy(true);
@@ -2776,13 +2850,66 @@ function App() {
           {fetchErrors.length > 0 && (
             <div className="inbox-error" role="alert">
               <strong>Some accounts could not sync:</strong>
-              <ul>
-                {fetchErrors.map((e) => (
-                  <li key={e.accountId}>
-                    {e.email}: {e.message}
-                  </li>
-                ))}
+              <ul className="sync-error-list">
+                {fetchErrors.map((e) => {
+                  const account = accounts.find((a) => a.id === e.accountId);
+                  const providerLabel = account
+                    ? PROVIDER_LABELS[account.provider] ?? "Sign-in"
+                    : "Sign-in";
+                  const busy = reauthAccountId === e.accountId;
+                  return (
+                    <li
+                      key={e.accountId}
+                      className={e.needsReauth ? "sync-error reauth" : "sync-error"}
+                    >
+                      <span
+                        className="sync-error-message"
+                        title={e.needsReauth ? e.message : undefined}
+                      >
+                        <strong>{e.email}:</strong>{" "}
+                        {e.needsReauth
+                          ? `${providerLabel} sign-in expired. Reconnect to resume syncing.`
+                          : e.message}
+                      </span>
+                      {e.needsReauth &&
+                        account?.authType === "oauth2" &&
+                        (busy ? (
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() => void cancelReconnect()}
+                          >
+                            Cancel sign-in
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn small accent-btn"
+                            onClick={() => void reconnectAccount(e.accountId)}
+                            disabled={
+                              reauthAccountId !== null || signingIn || formBusy
+                            }
+                          >
+                            Reconnect
+                          </button>
+                        ))}
+                    </li>
+                  );
+                })}
               </ul>
+              {fetchErrors.some(
+                (e) =>
+                  e.needsReauth &&
+                  accounts.some(
+                    (a) => a.id === e.accountId && a.provider === "gmail",
+                  ),
+              ) && (
+                <p className="sync-error-hint">
+                  Gmail sign-ins expire every 7 days while the Google OAuth
+                  app is in Testing mode. Reconnecting renews access for
+                  another 7 days.
+                </p>
+              )}
             </div>
           )}
 
