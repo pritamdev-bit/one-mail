@@ -16,6 +16,12 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { marked } from "marked";
 import { THEMES, applyTheme, loadTheme, type ThemeId } from "./theme";
+import {
+  FONTS,
+  applyFont,
+  loadFont,
+  type FontId,
+} from "./fonts";
 import "./App.css";
 
 // --- Types mirroring src-tauri/src/lib.rs -----------------------------------
@@ -792,6 +798,11 @@ function App() {
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
+  // Typeface choice (Settings → Font), persisted like the theme.
+  const [font, setFont] = useState<FontId>(loadFont);
+  useEffect(() => {
+    applyFont(font);
+  }, [font]);
   // Whole-webview zoom (keyboard/wheel + Settings → Appearance). Kept in a
   // ref too so repeated shortcuts always step from the latest value.
   const [zoomPercent, setZoomPercent] = useState(loadZoomPercent);
@@ -1542,8 +1553,8 @@ function App() {
   }, [showAdd, formProvider]);
 
   // Follow the OS preferred text size (Windows TextScaleFactor / GNOME
-  // text-scaling-factor) while keeping IBM Plex Mono: CSS rem sizes scale
-  // off the root font-size calc in App.css. Default (100%) = no change.
+  // text-scaling-factor) in the chosen app font: CSS rem sizes scale off
+  // the root font-size calc in App.css. Default (100%) = no change.
   useEffect(() => {
     void (async () => {
       try {
@@ -2701,6 +2712,34 @@ function App() {
                       +
                     </button>
                   </div>
+                </div>
+              </section>
+
+              <section className="settings-section">
+                <h3>Font</h3>
+                <div role="radiogroup" aria-label="Font">
+                  {FONTS.map((f) => (
+                    <label className="setting-row font-row" key={f.id}>
+                      <input
+                        type="radio"
+                        name="font"
+                        value={f.id}
+                        checked={font === f.id}
+                        onChange={() => setFont(f.id)}
+                      />
+                      <span>
+                        {f.label}
+                        <small>{f.description}</small>
+                      </span>
+                      <span
+                        className="font-sample"
+                        style={{ fontFamily: f.stack }}
+                        aria-hidden="true"
+                      >
+                        Aa
+                      </span>
+                    </label>
+                  ))}
                 </div>
               </section>
 

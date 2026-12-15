@@ -4444,9 +4444,9 @@ fn start_live_watchers(
 // --- Taskbar unread badge (WhatsApp-style) -----------------------------------
 //
 // Windows has no numeric badge API, so the count is rendered into an overlay
-// icon (red disc, white number) shown at the taskbar button's corner. macOS
-// has a real dock badge API. The frontend pushes the total INBOX unread
-// count whenever it changes; 0 clears the badge.
+// icon (red disc with the count) shown at the taskbar button's corner. Past
+// 99 only the disc is drawn. macOS has a real dock badge API. The frontend
+// pushes the total INBOX unread count whenever it changes; 0 clears the badge.
 
 fn badge_rgba(count: u32) -> Vec<u8> {
     // Per Microsoft's SetOverlayIcon docs the Shell displays overlays at a
@@ -4476,8 +4476,10 @@ fn badge_rgba(count: u32) -> Vec<u8> {
         }
     }
 
+    // Past 99 the badge is just the red disc: a taskbar overlay is too
+    // small for a third glyph, and "99+" reads like a clipped number.
     let text: String = if count > 99 {
-        "99+".to_string()
+        String::new()
     } else {
         count.to_string()
     };
@@ -4511,19 +4513,21 @@ fn badge_rgba(count: u32) -> Vec<u8> {
     // padding inside the disc; bitmap-font fallback elsewhere/on failure.
     let mut drawn_font = false;
     #[cfg(windows)]
-    if let Some(coverage) = render_badge_text_gdi(&text) {
-        for (i, cov) in coverage.iter().enumerate() {
-            let a = px[i * 4 + 3];
-            if a > 0 && *cov > 0 {
-                // Blend toward black (the digit color).
-                let t = *cov as u16;
-                for c in 0..3 {
-                    let bg = px[i * 4 + c] as u16;
-                    px[i * 4 + c] = (bg * (255 - t) / 255) as u8;
+    if !text.is_empty() {
+        if let Some(coverage) = render_badge_text_gdi(&text) {
+            for (i, cov) in coverage.iter().enumerate() {
+                let a = px[i * 4 + 3];
+                if a > 0 && *cov > 0 {
+                    // Blend toward black (the digit color).
+                    let t = *cov as u16;
+                    for c in 0..3 {
+                        let bg = px[i * 4 + c] as u16;
+                        px[i * 4 + c] = (bg * (255 - t) / 255) as u8;
+                    }
                 }
             }
+            drawn_font = true;
         }
-        drawn_font = true;
     }
     if !drawn_font {
         for (ci, ch) in text.chars().enumerate() {
@@ -5796,12 +5800,21 @@ mod tests {
         };
         assert_eq!(at(47, 0), [0, 0, 0, 0], "corner stays transparent");
         assert_eq!(at(24, 8), [233, 79, 55, 255], "disc is accent red");
-        assert!(
-            (0..48).any(|y| (0..48).any(|x| at(x, y) == [0, 0, 0, 255])),
-            "black digit pixels exist"
-        );
-        // 150 caps to "99+" — still a valid same-size buffer.
-        assert_eq!(super::badge_rgba(150).len(), px.len());
+        let has_dark = |px: &[u8]| {
+            (0..48).any(|y| {
+                (0..48).any(|x| {
+                    let i = (y * 48 + x) * 4;
+                    px[i..i + 4] == [0, 0, 0, 255]
+                })
+            })
+        };
+        assert!(has_dark(&px), "black digit pixels exist");
+
+        // 99 still shows its number; 100+ is only the red disc.
+        assert!(has_dark(&super::badge_rgba(99)));
+        let px100 = super::badge_rgba(100);
+        assert_eq!(px100.len(), px.len());
+        assert!(!has_dark(&px100), "100+ must not draw a number");
 
         // Padding: the number's dark pixels (two-digit worst case) stay
         // well inside the disc, clear of its edge.
