@@ -124,17 +124,18 @@ jobs:
             src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
 
-  # Real pacman package (Tauri has no pacman target): build the .deb payload
-  # into a .pkg.tar.zst inside an Arch container and attach it to the release.
+  # Real pacman package (Tauri has no pacman target): assemble the .deb payload
+  # into a .pkg.tar.zst directly on the runner. No Docker/Arch container is
+  # pulled, so a Docker Hub outage or rate limit can't block the release.
   arch:
     name: Build Arch package
     needs: [build]
     runs-on: ubuntu-latest
-    container:
-      image: archlinux:latest
-      options: --user root
     steps:
-      - uses: actions/checkout@v4
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools zstd
 
       - uses: actions/download-artifact@v7
         with:
@@ -145,40 +146,53 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm
-          pacman -S --noconfirm --needed base-devel sudo
           DEB=$(find artifacts -name '*.deb' | head -n1)
           test -n "$DEB"
           VERSION=$(basename "$DEB" | sed -E 's/^.*_([0-9]+\.[0-9]+\.[0-9]+)_amd64\.deb$/\1/')
           test -n "$VERSION"
-          useradd -m builder
-          mkdir -p build out
-          cp "$DEB" build/one-mail.deb
-          DEB_SHA=$(sha256sum build/one-mail.deb | cut -d' ' -f1)
-          cat > build/PKGBUILD <<EOF
-          pkgname=one-mail-bin
-          pkgver=$VERSION
-          pkgrel=1
-          pkgdesc="Multi-account desktop email client with a unified inbox"
-          arch=('x86_64')
-          url="https://github.com/pritamdev-bit/one-mail"
-          license=('custom')
-          provides=('one-mail')
-          conflicts=('one-mail')
-          depends=('webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'gtk3')
-          options=('!debug' '!strip')
-          source=("one-mail.deb")
-          sha256sums=('$DEB_SHA')
-          package() {
-            mkdir -p "\$pkgdir"
-            bsdtar -xf "\$srcdir/one-mail.deb" -C "\$pkgdir" data.tar.*
-            bsdtar -xf "\$pkgdir"/data.tar.* -C "\$pkgdir"
-            rm "\$pkgdir"/data.tar.*
-          }
+
+          rm -rf root pkg out
+          mkdir -p root pkg out
+          bsdtar -xf "$DEB" -C root data.tar.*
+          bsdtar -xf root/data.tar.* -C pkg
+          rm -rf root
+
+          NOW=$(date +%s)
+          INSTALLED_SIZE=$(du -sb pkg | cut -f1)
+          cat > pkg/.PKGINFO <<EOF
+          # Generated for one-mail-bin
+          pkgname = one-mail-bin
+          pkgbase = one-mail-bin
+          xdata = pkgtype=pkg
+          pkgver = ${VERSION}-1
+          pkgdesc = Multi-account desktop email client with a unified inbox
+          url = https://github.com/pritamdev-bit/one-mail
+          builddate = ${NOW}
+          packager = Unknown Packager
+          size = ${INSTALLED_SIZE}
+          arch = x86_64
+          license = custom
+          conflict = one-mail
+          provides = one-mail
+          depend = webkit2gtk-4.1
+          depend = libayatana-appindicator
+          depend = librsvg
+          depend = gtk3
           EOF
-          chown -R builder:builder build
-          su - builder -c "cd $(pwd)/build && makepkg -d --noconfirm"
-          cp build/*.pkg.tar.zst out/
+
+          # .MTREE metadata like makepkg emits (paths, modes, hashes).
+          (cd pkg && bsdtar --uid 0 --gid 0 --uname root --gname root -czf "$OLDPWD/.MTREE.tmp" \
+            --format=mtree \
+            --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' \
+            ./.PKGINFO $(find . -mindepth 1 -maxdepth 1 ! -name '.PKGINFO' ! -name '.MTREE' -printf './%f\n' | sort))
+          mv .MTREE.tmp pkg/.MTREE
+
+          # Root-owned payload, metadata files first, zstd-compressed tar.
+          (cd pkg && bsdtar --uid 0 --gid 0 --uname root --gname root -cf - \
+            .PKGINFO .MTREE \
+            $(find . -mindepth 1 -maxdepth 1 ! -name '.PKGINFO' ! -name '.MTREE' -printf '%f\n' | sort)) \
+            | zstd -T0 -19 -f -o "out/one-mail-bin-${VERSION}-1-x86_64.pkg.tar.zst"
+
           ls -lh out
           echo "ONEMAIL_VERSION=$VERSION" >> "$GITHUB_ENV"
 
