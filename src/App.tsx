@@ -2613,7 +2613,7 @@ function App() {
         <div className="content">
           {showSettings ? (
             <section className="settings-page">
-              <div className="reading-actions">
+              <div className="settings-head">
                 <button
                   type="button"
                   className="btn"
@@ -2621,166 +2621,153 @@ function App() {
                 >
                   ← Back
                 </button>
+                <h2 className="settings-title">Settings</h2>
               </div>
-              <h2 className="settings-title">Settings</h2>
 
-              <section className="settings-section">
-                <h3>Background</h3>
-                <label className="setting-row">
-                  <input
-                    type="checkbox"
-                    checked={runOnStartup}
-                    onChange={() => void toggleRunOnStartup()}
-                  />
-                  <span>
-                    Run on startup
-                    <small>
-                      Launch One Mail automatically when you sign in to your
-                      PC (starts hidden in the system tray).
-                    </small>
-                  </span>
-                </label>
-                <label className="setting-row">
-                  <input
-                    type="checkbox"
-                    checked={closeToTray}
-                    onChange={() => void toggleCloseToTray()}
-                  />
-                  <span>
-                    Run in background
-                    <small>
-                      Closing the window hides One Mail to the system tray
-                      instead of quitting — mail, badge, and notifications
-                      keep working. Use Exit in the tray menu to quit fully.
-                    </small>
-                  </span>
-                </label>
-              </section>
+              <div className="settings-grid">
+                <section className="settings-card">
+                  <h3>Background</h3>
+                  <label className="setting-row">
+                    <input
+                      type="checkbox"
+                      checked={runOnStartup}
+                      onChange={() => void toggleRunOnStartup()}
+                    />
+                    <span>
+                      Run on startup
+                      <small>
+                        Launch One Mail automatically when you sign in to your
+                        PC (starts hidden in the system tray).
+                      </small>
+                    </span>
+                  </label>
+                  <label className="setting-row">
+                    <input
+                      type="checkbox"
+                      checked={closeToTray}
+                      onChange={() => void toggleCloseToTray()}
+                    />
+                    <span>
+                      Run in background
+                      <small>
+                        Closing the window hides One Mail to the system tray
+                        instead of quitting — mail, badge, and notifications
+                        keep working. Use Exit in the tray menu to quit fully.
+                      </small>
+                    </span>
+                  </label>
+                </section>
 
-              <section className="settings-section">
-                <h3>Appearance</h3>
-                <div role="radiogroup" aria-label="Theme">
-                  {THEMES.map((t) => (
-                    <label className="setting-row theme-row" key={t.id}>
-                      <input
-                        type="radio"
-                        name="theme"
-                        value={t.id}
-                        checked={theme === t.id}
-                        onChange={() => setTheme(t.id)}
-                      />
-                      <span>
-                        {t.label}
-                        <small>{t.description}</small>
-                      </span>
-                      <span
-                        className={`theme-swatch theme-swatch-${t.id}`}
-                        aria-hidden="true"
+                <section className="settings-card">
+                  <h3>Appearance</h3>
+                  <div
+                    className="theme-options"
+                    role="radiogroup"
+                    aria-label="Theme"
+                  >
+                    {THEMES.map((t) => (
+                      <label
+                        className={`option-tile theme-tile${
+                          theme === t.id ? " selected" : ""
+                        }`}
+                        key={t.id}
+                        title={t.description}
                       >
-                        <span className="sw-sidebar" />
-                        <span className="sw-accent" />
-                      </span>
-                    </label>
-                  ))}
-                </div>
-                <div className="setting-row static zoom-row">
-                  <span>
-                    Zoom
-                    <small>
-                      Ctrl + + / Ctrl + - or Ctrl + mouse wheel scales the
-                      whole app. Ctrl + 0 resets to 100%.
-                    </small>
-                  </span>
-                  <div className="zoom-control">
-                    <button
-                      type="button"
-                      className="btn zoom-step"
-                      onClick={() => changeZoom(-ZOOM_STEP)}
-                      disabled={zoomPercent <= ZOOM_MIN}
-                      aria-label="Zoom out"
-                    >
-                      −
-                    </button>
-                    <span className="zoom-value">{zoomPercent}%</span>
-                    <button
-                      type="button"
-                      className="btn zoom-step"
-                      onClick={() => changeZoom(ZOOM_STEP)}
-                      disabled={zoomPercent >= ZOOM_MAX}
-                      aria-label="Zoom in"
-                    >
-                      +
-                    </button>
+                        <span
+                          className={`theme-swatch theme-swatch-${t.id}`}
+                          aria-hidden="true"
+                        >
+                          <span className="sw-sidebar" />
+                          <span className="sw-accent" />
+                        </span>
+                        <span className="option-label">
+                          <input
+                            type="radio"
+                            name="theme"
+                            value={t.id}
+                            checked={theme === t.id}
+                            onChange={() => setTheme(t.id)}
+                          />
+                          {t.label}
+                        </span>
+                      </label>
+                    ))}
                   </div>
-                </div>
-              </section>
-
-              <section className="settings-section">
-                <h3>Font</h3>
-                <div role="radiogroup" aria-label="Font">
-                  {FONTS.map((f) => (
-                    <label className="setting-row font-row" key={f.id}>
-                      <input
-                        type="radio"
-                        name="font"
-                        value={f.id}
-                        checked={font === f.id}
-                        onChange={() => setFont(f.id)}
-                      />
-                      <span>
-                        {f.label}
-                        <small>{f.description}</small>
-                      </span>
-                      <span
-                        className="font-sample"
-                        style={{ fontFamily: f.stack }}
-                        aria-hidden="true"
-                      >
-                        Aa
-                      </span>
-                    </label>
-                  ))}
-                </div>
-              </section>
-
-              <section className="settings-section">
-                <h3>Updates</h3>
-                <div className="setting-row static">
-                  <span>Version</span>
-                  <span className="setting-value">{appVersion || "—"}</span>
-                </div>
-                {updateMode === "package-manager" ? (
-                  <>
-                    <button
-                      type="button"
-                      className="release-link"
-                      onClick={() =>
-                        void openUrl(
-                          "https://github.com/pritamdev-bit/one-mail/releases/latest",
-                        )
-                      }
-                    >
-                      View releases on GitHub ↗
-                    </button>
-                    <p className="update-status">
-                      Updates for this install are handled by your package
-                      manager (pacman, apt or dnf) — update One Mail there.
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <div className="update-row">
+                  <div className="setting-row static zoom-row">
+                    <span>
+                      Zoom
+                      <small>
+                        Ctrl + + / Ctrl + - or Ctrl + mouse wheel scales the
+                        whole app. Ctrl + 0 resets to 100%.
+                      </small>
+                    </span>
+                    <div className="zoom-control">
                       <button
                         type="button"
-                        className="btn"
-                        onClick={() => void checkForUpdates()}
-                        disabled={
-                          updateStatus.kind === "checking" ||
-                          updateStatus.kind === "downloading"
-                        }
+                        className="btn zoom-step"
+                        onClick={() => changeZoom(-ZOOM_STEP)}
+                        disabled={zoomPercent <= ZOOM_MIN}
+                        aria-label="Zoom out"
                       >
-                        Check for updates
+                        −
                       </button>
+                      <span className="zoom-value">{zoomPercent}%</span>
+                      <button
+                        type="button"
+                        className="btn zoom-step"
+                        onClick={() => changeZoom(ZOOM_STEP)}
+                        disabled={zoomPercent >= ZOOM_MAX}
+                        aria-label="Zoom in"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="settings-card">
+                  <h3>Font</h3>
+                  <div
+                    className="font-options"
+                    role="radiogroup"
+                    aria-label="Font"
+                  >
+                    {FONTS.map((f) => (
+                      <label
+                        className={`option-tile font-tile${
+                          font === f.id ? " selected" : ""
+                        }`}
+                        key={f.id}
+                        title={f.description}
+                      >
+                        <input
+                          type="radio"
+                          name="font"
+                          value={f.id}
+                          checked={font === f.id}
+                          onChange={() => setFont(f.id)}
+                        />
+                        <span
+                          className="font-sample"
+                          style={{ fontFamily: f.stack }}
+                          aria-hidden="true"
+                        >
+                          Aa
+                        </span>
+                        <span className="option-label">{f.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="settings-card">
+                  <h3>Updates</h3>
+                  <div className="setting-row static">
+                    <span>Version</span>
+                    <span className="setting-value">{appVersion || "—"}</span>
+                  </div>
+                  {updateMode === "package-manager" ? (
+                    <>
                       <button
                         type="button"
                         className="release-link"
@@ -2792,46 +2779,71 @@ function App() {
                       >
                         View releases on GitHub ↗
                       </button>
-                      {updateStatus.kind === "available" && (
-                        <button
-                          type="button"
-                          className="btn accent-btn"
-                          onClick={() => void installUpdate()}
-                        >
-                          Install update
-                        </button>
-                      )}
-                      {updateStatus.kind === "ready" && (
-                        <button
-                          type="button"
-                          className="btn accent-btn"
-                          onClick={() => void relaunch()}
-                        >
-                          Restart now
-                        </button>
-                      )}
-                    </div>
-                    {updateStatus.kind !== "idle" && (
-                      <p
-                        className={`update-status update-status-${updateStatus.kind}`}
-                        role="status"
-                      >
-                        {updateStatus.message}
+                      <p className="update-status">
+                        Updates for this install are handled by your package
+                        manager (pacman, apt or dnf) — update One Mail there.
                       </p>
-                    )}
-                  </>
-                )}
-              </section>
+                    </>
+                  ) : (
+                    <>
+                      <div className="update-row">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void checkForUpdates()}
+                          disabled={
+                            updateStatus.kind === "checking" ||
+                            updateStatus.kind === "downloading"
+                          }
+                        >
+                          Check for updates
+                        </button>
+                        <button
+                          type="button"
+                          className="release-link"
+                          onClick={() =>
+                            void openUrl(
+                              "https://github.com/pritamdev-bit/one-mail/releases/latest",
+                            )
+                          }
+                        >
+                          View releases on GitHub ↗
+                        </button>
+                        {updateStatus.kind === "available" && (
+                          <button
+                            type="button"
+                            className="btn accent-btn"
+                            onClick={() => void installUpdate()}
+                          >
+                            Install update
+                          </button>
+                        )}
+                        {updateStatus.kind === "ready" && (
+                          <button
+                            type="button"
+                            className="btn accent-btn"
+                            onClick={() => void relaunch()}
+                          >
+                            Restart now
+                          </button>
+                        )}
+                      </div>
+                      {updateStatus.kind !== "idle" && (
+                        <p
+                          className={`update-status update-status-${updateStatus.kind}`}
+                          role="status"
+                        >
+                          {updateStatus.message}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </section>
+              </div>
 
-              <section className="settings-section">
-                <h3>About</h3>
-                <div className="setting-row static">
-                  <span>One Mail</span>
-                  <span className="setting-value">
-                    Multi-account email client
-                  </span>
-                </div>
-              </section>
+              <p className="settings-footnote">
+                One Mail — Multi-account email client
+              </p>
             </section>
           ) : (
             <>

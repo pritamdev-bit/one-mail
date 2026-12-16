@@ -28,7 +28,7 @@ See [`plan.md`](plan.md) for the full project plan, design system, and phase roa
 - **Read/unread** — opening a message marks it read on the server; the reading pane can toggle the flag either way (synced + cached).
 - **Folders, search, move** — Inbox/Starred/Sent/Drafts/Trash/Archive tabs backed by real per-account IMAP folders (UID-delta synced like the inbox); FTS5 full-text search across the whole local cache (scoped to the current folder/account); star/unstar from the list or reading pane; Archive, Delete (permanent from Trash), and Restore-to-Inbox via IMAP MOVE with a COPY+EXPUNGE fallback.
 - **Live updates & unread counts** — a per-account IMAP IDLE watcher (25-minute reconnect cycles with fresh auth; 60-second NOOP polling fallback for servers without IDLE) silently syncs new mail as it arrives; per-account unread counts show in the sidebar and the title total.
-- **Desktop UI details** — dark primary theme, four app fonts (IBM Plex Mono default, Inter, Roboto, Geist; switch in Settings → Font, follows your OS text-size setting), whole-app zoom (Ctrl + `+` / `-` / `0`, Ctrl + mouse wheel, or Settings → Appearance), an unread taskbar badge that shows the count through 99 and just a red dot above that, email links open in your default browser, a GitHub releases link under Settings → Updates for manual/package-manager installs, draggable sidebar that collapses to an icons-only rail, top-center toasts for confirmations, slim themed scrollbars.
+- **Desktop UI details** — dark primary theme, four app fonts (IBM Plex Mono default, Inter, Ubuntu, System; switch in Settings → Font, follows your OS text-size setting), whole-app zoom (Ctrl + `+` / `-` / `0`, Ctrl + mouse wheel, or Settings → Appearance), an unread taskbar badge that shows the count through 99 and just a red dot above that, email links open in your default browser, a GitHub releases link under Settings → Updates for manual/package-manager installs, draggable sidebar that collapses to an icons-only rail, top-center toasts for confirmations, slim themed scrollbars.
 
 **Security:** passwords and OAuth refresh tokens live **only in the OS keychain** (never in SQLite, config files, or logs); connections are TLS-only; HTML mail is sanitized and sandboxed before display. The git-ignored `dev-config.toml` / `dev-oauth.json` files exist only for the Phase 1 OAuth spike client credentials — account secrets themselves are in the keychain.
 
@@ -41,10 +41,10 @@ npm install
 npm run tauri dev
 ```
 
-### Windows installer (v1.0.19)
+### Windows installer (v1.0.20)
 
 `npm run tauri build` produces a per-user NSIS installer at
-`src-tauri/target/release/bundle/nsis/One Mail_1.0.19_x64-setup.exe`.
+`src-tauri/target/release/bundle/nsis/One Mail_1.0.20_x64-setup.exe`.
 It is **unsigned**, so SmartScreen may warn about an unknown publisher
 ("More info → Run anyway") until code signing is set up. Installed data
 (SQLite cache) lives in `%APPDATA%\com.local.onemail\`; account secrets stay
@@ -81,7 +81,7 @@ WEBKIT_DISABLE_DMABUF_RENDERER=1 one-mail
 For the AppImage:
 
 ```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.19_amd64.AppImage
+WEBKIT_DISABLE_DMABUF_RENDERER=1 ./One.Mail_1.0.20_amd64.AppImage
 ```
 
 To make it permanent for menu launches, add
@@ -108,7 +108,7 @@ npm run tauri build
 ```
 
 Windows and Linux releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
-on a version tag (`git tag v1.0.19 && git push origin v1.0.19`). The updater in
+on a version tag (`git tag v1.0.20 && git push origin v1.0.20`). The updater in
 Settings checks the latest GitHub release; Linux `.deb`/`.rpm` installs are
 updated through the package manager. macOS is not built.
 
@@ -161,7 +161,7 @@ dev-config.example.toml   Gmail OAuth client template (copy to git-ignored dev-c
 
 - **Phase 6** — Outlook.com via Microsoft Entra OAuth2 (XOAUTH2 for IMAP + SMTP).
 - **Phase 7** — Installers, code signing/notarization, auto-update.
-- **Phase 8 (finishing touch)** — ✅ Shipped: Dark (primary), Monochrome and Light themes (Settings → Appearance) plus IBM Plex Mono, Inter, Roboto and Geist fonts (Settings → Font), all persisted across restarts (colors/type only; layout unchanged).
+- **Phase 8 (finishing touch)** — ✅ Shipped: Dark (primary), Monochrome and Light themes (Settings → Appearance) plus IBM Plex Mono, Inter, Ubuntu and System fonts (Settings → Font), all persisted across restarts (colors/type only; layout unchanged).
 
 ## Recommended IDE setup
 

@@ -3,7 +3,7 @@
 // Stacks include platform fallbacks so the app still renders when the
 // Google Fonts request is unavailable (offline first launch).
 
-export type FontId = "plex" | "inter" | "roboto" | "geist";
+export type FontId = "plex" | "inter" | "ubuntu" | "system";
 
 export const FONTS: {
   id: FontId;
@@ -26,18 +26,20 @@ export const FONTS: {
       '"Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif',
   },
   {
-    id: "roboto",
-    label: "Roboto",
+    id: "ubuntu",
+    label: "Ubuntu",
     description:
-      "Google's app font, used across Android, Gmail, and YouTube.",
-    stack: '"Roboto", ui-sans-serif, system-ui, "Segoe UI", sans-serif',
+      "Ubuntu's humanist sans, used across the Ubuntu desktop and GNOME apps.",
+    stack:
+      '"Ubuntu", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif',
   },
   {
-    id: "geist",
-    label: "Geist",
-    description: "Vercel's modern UI font, built for developer tools.",
+    id: "system",
+    label: "System",
+    description:
+      "Your operating system's default UI font: Segoe UI on Windows, San Francisco on macOS, Cantarell on Linux.",
     stack:
-      '"Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif',
+      'system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
   },
 ];
 
@@ -47,7 +49,7 @@ const FONT_KEY = "one-mail-font";
 export function loadFont(): FontId {
   try {
     const v = localStorage.getItem(FONT_KEY);
-    if (v === "plex" || v === "inter" || v === "roboto" || v === "geist") {
+    if (v === "plex" || v === "inter" || v === "ubuntu" || v === "system") {
       return v;
     }
   } catch {
