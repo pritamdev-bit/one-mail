@@ -1786,6 +1786,23 @@ button:disabled {
   min-height: 160px;
 }
 
+.compose-message-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.8667rem;
+  color: var(--muted);
+}
+
+.compose-editor-frame {
+  width: 100%;
+  height: 340px;
+  min-height: 220px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: #f6f7eb;
+}
+
 .compose-head {
   display: flex;
   align-items: center;

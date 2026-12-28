@@ -5283,9 +5283,41 @@ fn validate_compose_content(subject: &str, body: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds the RFC 5322 message (headers, plain-text body and attachments).
-/// Split out from `send_email` so the MIME layout is unit-testable without
-/// opening an SMTP connection.
+/// One inline image (e.g. carried from a forwarded HTML email) to embed in
+/// the `multipart/related` body next to the HTML part.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendInlineImage {
+    content_id: String,
+    filename: String,
+    mime: String,
+    data_base64: String,
+}
+
+struct OutgoingInlineImage {
+    content_id: String,
+    filename: String,
+    content_type: lettre::message::header::ContentType,
+    bytes: Vec<u8>,
+}
+
+fn sanitize_outgoing_filename(raw: &str) -> String {
+    std::path::Path::new(raw)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "attachment".to_string())
+        .replace('\r', "")
+        .replace('\n', "")
+}
+
+/// Builds the RFC 5322 message. Plain-text mail stays a simple text body
+/// (optionally `multipart/mixed` with attachments). When `body_html` is
+/// present the message is a standard rich email like any mail client sends:
+/// `multipart/alternative` with plain-text + HTML, the HTML branch wrapped in
+/// `multipart/related` when inline `cid:` images are present, and the whole
+/// body wrapped in `multipart/mixed` when regular attachments are attached.
+/// Split out from `send_email` so the MIME layout is unit-testable.
 fn build_outgoing_message(
     from: lettre::address::Address,
     to_addrs: Vec<lettre::address::Address>,
@@ -5293,6 +5325,8 @@ fn build_outgoing_message(
     bcc_addrs: Vec<lettre::address::Address>,
     subject: String,
     body: String,
+    body_html: Option<String>,
+    inline_images: Vec<OutgoingInlineImage>,
     decoded: Vec<(String, lettre::message::header::ContentType, Vec<u8>)>,
 ) -> Result<lettre::Message, String> {
     use lettre::message::{Attachment, MultiPart, SinglePart};
@@ -5308,26 +5342,59 @@ fn build_outgoing_message(
         builder = builder.bcc(addr.into());
     }
 
-    if decoded.is_empty() {
-        builder
-            .body(body)
-            .map_err(|e| format!("building message: {e}"))
-    } else {
+    let html = body_html.filter(|html| !html.trim().is_empty());
+    let Some(html) = html else {
+        if decoded.is_empty() {
+            return builder
+                .body(body)
+                .map_err(|e| format!("building message: {e}"));
+        }
         let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(body));
         for (filename, content_type, bytes) in decoded {
             multipart =
                 multipart.singlepart(Attachment::new(filename).body(bytes, content_type));
         }
-        builder
+        return builder
             .multipart(multipart)
+            .map_err(|e| format!("building message: {e}"));
+    };
+
+    let alternative = if inline_images.is_empty() {
+        MultiPart::alternative()
+            .singlepart(SinglePart::plain(body))
+            .singlepart(SinglePart::html(html))
+    } else {
+        let mut related = MultiPart::related().singlepart(SinglePart::html(html));
+        for image in inline_images {
+            related = related.singlepart(
+                Attachment::new_inline_with_name(image.content_id, image.filename)
+                    .body(image.bytes, image.content_type),
+            );
+        }
+        MultiPart::alternative()
+            .singlepart(SinglePart::plain(body))
+            .multipart(related)
+    };
+
+    if decoded.is_empty() {
+        builder
+            .multipart(alternative)
+            .map_err(|e| format!("building message: {e}"))
+    } else {
+        let mut mixed = MultiPart::mixed().multipart(alternative);
+        for (filename, content_type, bytes) in decoded {
+            mixed = mixed.singlepart(Attachment::new(filename).body(bytes, content_type));
+        }
+        builder
+            .multipart(mixed)
             .map_err(|e| format!("building message: {e}"))
     }
 }
 
-/// Sends a plain-text email from one account via SMTP, with any number of
-/// To/Cc/Bcc recipients and optional attachments: PLAIN/LOGIN + password for
-/// password accounts, XOAUTH2 + access token (refreshed from the
-/// keychain-stored refresh token) for Gmail OAuth.
+/// Sends an email from one account via SMTP, with any number of To/Cc/Bcc
+/// recipients, optional rich HTML body (with inline images) and attachments:
+/// PLAIN/LOGIN + password for password accounts, XOAUTH2 + access token
+/// (refreshed from the keychain-stored refresh token) for Gmail OAuth.
 #[tauri::command]
 async fn send_email(
     db: tauri::State<'_, DbState>,
@@ -5337,6 +5404,8 @@ async fn send_email(
     bcc: Vec<String>,
     subject: String,
     body: String,
+    body_html: Option<String>,
+    inline_images: Vec<SendInlineImage>,
     attachments: Vec<SendAttachment>,
 ) -> Result<String, String> {
     use lettre::message::header::ContentType;
@@ -5354,6 +5423,33 @@ async fn send_email(
     let cc_addrs = parse_recipient_addresses(&cc, "Cc")?;
     let bcc_addrs = parse_recipient_addresses(&bcc, "Bcc")?;
 
+    let mut decoded_inline: Vec<OutgoingInlineImage> = Vec::with_capacity(inline_images.len());
+    for image in inline_images {
+        use base64::Engine as _;
+        let content_id: String = image
+            .content_id
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_control() && *c != '<' && *c != '>')
+            .collect();
+        if content_id.is_empty() {
+            return Err("Inline image is missing a Content-ID.".to_string());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image.data_base64.trim())
+            .map_err(|e| format!("decoding inline image '{}': {e}", image.filename))?;
+        let filename = sanitize_outgoing_filename(&image.filename);
+        let content_type = ContentType::parse(&image.mime).unwrap_or_else(|_| {
+            ContentType::parse("application/octet-stream").expect("valid MIME type")
+        });
+        decoded_inline.push(OutgoingInlineImage {
+            content_id,
+            filename,
+            content_type,
+            bytes,
+        });
+    }
+    let inline_bytes: usize = decoded_inline.iter().map(|image| image.bytes.len()).sum();
+
     let mut decoded: Vec<(String, ContentType, Vec<u8>)> =
         Vec::with_capacity(attachments.len());
     let mut attachment_bytes = 0usize;
@@ -5369,13 +5465,7 @@ async fn send_email(
         if attachment_bytes > MAX_ATTACHMENT_BYTES {
             return Err("Attachments exceed the 12 MB total limit.".to_string());
         }
-        let filename = std::path::Path::new(&attachment.filename)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| "attachment".to_string())
-            .replace('\r', "")
-            .replace('\n', "");
+        let filename = sanitize_outgoing_filename(&attachment.filename);
         let content_type = ContentType::parse(&attachment.mime).unwrap_or_else(|_| {
             ContentType::parse("application/octet-stream").expect("valid MIME type")
         });
@@ -5433,12 +5523,14 @@ async fn send_email(
         bcc_addrs,
         subject,
         body,
+        body_html,
+        decoded_inline,
         decoded,
     )?;
 
-    // Attachments can push the SMTP transaction well past the plain-text
-    // timeout, especially on slower upstream connections.
-    let send_timeout = if attachment_bytes > 0 { 240 } else { 45 };
+    // Attachments/inline images can push the SMTP transaction well past the
+    // plain-text timeout, especially on slower upstream connections.
+    let send_timeout = if attachment_bytes + inline_bytes > 0 { 240 } else { 45 };
     tokio::time::timeout(Duration::from_secs(send_timeout), transport.send(email))
         .await
         .map_err(|_| format!("SMTP send timed out after {send_timeout} seconds."))?
@@ -5551,6 +5643,8 @@ mod tests {
             Vec::new(),
             "Attachment test".to_string(),
             "Please see attached.".to_string(),
+            None,
+            Vec::new(),
             vec![(
                 "note.txt".to_string(),
                 lettre::message::header::ContentType::parse("text/plain")
@@ -5585,6 +5679,71 @@ mod tests {
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].attachment_name(), Some("note.txt"));
         assert_eq!(attachments[0].decoded().as_ref(), b"hello attachment");
+    }
+
+    #[test]
+    fn outgoing_html_forward_keeps_html_related_images_and_attachments() {
+        use super::{
+            OutgoingInlineImage, build_outgoing_message, parse_full_message,
+            parse_recipient_addresses,
+        };
+
+        let html = "<!doctype html><html><head><style>.hero{color:#123456}</style></head>\
+            <body><p>FYI</p><div>---------- Forwarded message ---------<br>From: a@example.com</div>\
+            <p class=\"hero\">Original <img src=\"cid:img1@example\" alt=\"logo\"></p></body></html>";
+        let report = b"%PDF-1.4 report".to_vec();
+        let email = build_outgoing_message(
+            "me@example.com".parse().expect("from address"),
+            parse_recipient_addresses(&["friend@example.com".to_string()], "To")
+                .expect("to addresses"),
+            Vec::new(),
+            Vec::new(),
+            "Fwd: Newsletter".to_string(),
+            "FYI\n\n---------- Forwarded message ---------\nFrom: a@example.com".to_string(),
+            Some(html.to_string()),
+            vec![OutgoingInlineImage {
+                content_id: "img1@example".to_string(),
+                filename: "logo.png".to_string(),
+                content_type: lettre::message::header::ContentType::parse("image/png")
+                    .expect("inline content type"),
+                bytes: b"\x89PNG\r\n\x1a\nlogo".to_vec(),
+            }],
+            vec![(
+                "report.pdf".to_string(),
+                lettre::message::header::ContentType::parse("application/pdf")
+                    .expect("attachment content type"),
+                report,
+            )],
+        )
+        .expect("build html message");
+
+        let raw = email.formatted();
+        let wire = String::from_utf8_lossy(&raw);
+        assert!(wire.contains("multipart/mixed"), "root is mixed: {wire}");
+        assert!(wire.contains("multipart/alternative"), "has alternative");
+        assert!(wire.contains("multipart/related"), "has related");
+        assert!(wire.contains("Content-ID: <img1@example>"));
+        assert!(wire.contains("cid:img1@example"));
+
+        // Round-trip: the same parser the reading pane uses must see the
+        // untouched HTML layout, the inline image and the file attachment.
+        let parsed = parse_full_message(&raw).expect("parse generated message");
+        let stored_html = parsed.body_html.clone().expect("html body");
+        assert!(stored_html.contains("class=\"hero\""));
+        assert!(stored_html.contains(".hero{color:#123456}"));
+        assert!(stored_html.contains("data:image/png;base64,"));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "report.pdf");
+        assert_eq!(parsed.attachments[0].bytes, b"%PDF-1.4 report");
+        let text = parsed
+            .body_text
+            .as_deref()
+            .expect("plain-text alternative")
+            .replace("\r\n", "\n");
+        assert_eq!(
+            text,
+            "FYI\n\n---------- Forwarded message ---------\nFrom: a@example.com"
+        );
     }
 
     #[test]

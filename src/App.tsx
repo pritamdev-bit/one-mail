@@ -726,13 +726,21 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+interface SendInlineImage {
+  contentId: string;
+  filename: string;
+  mime: string;
+  dataBase64: string;
+}
+
 /** Prefix a forwarded subject once; existing Fwd:/Fw: prefixes are kept. */
 function forwardSubject(subject: string): string {
   const trimmed = subject.trim();
   return /^(fwd|fw):/i.test(trimmed) ? trimmed : `Fwd: ${trimmed}`;
 }
 
-/** Extract readable plain text from an HTML-only message body for forwarding. */
+/** Extract readable plain text from an HTML document. Used as the
+ * `text/plain` companion of the HTML part and as fallback text extraction. */
 function htmlToPlainText(html: string): string {
   const doc = new DOMParser().parseFromString(html, "text/html");
   doc
@@ -782,9 +790,11 @@ function htmlToPlainText(html: string): string {
     .trim();
 }
 
-/** Build the quoted original for a forwarded plain-text draft. */
-function buildForwardBody(detail: MessageDetail): string {
-  const clean = (value: string) => value.replace(/[\r\n]+/g, " ").trim();
+function cleanHeaderLine(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
+
+function forwardHeaderLines(detail: MessageDetail): string[] {
   const from =
     detail.fromName && detail.fromAddr
       ? `${detail.fromName} <${detail.fromAddr}>`
@@ -796,22 +806,224 @@ function buildForwardBody(detail: MessageDetail): string {
       ? detail.date
       : parsed.toLocaleString();
   }
-  const original = detail.bodyText?.trim()
-    ? detail.bodyText.trim()
-    : detail.bodyHtml
-      ? htmlToPlainText(detail.bodyHtml)
-      : "";
+  return [
+    "---------- Forwarded message ---------",
+    `From: ${cleanHeaderLine(from)}`,
+    `Date: ${cleanHeaderLine(date)}`,
+    `Subject: ${cleanHeaderLine(detail.subject)}`,
+    `To: ${cleanHeaderLine(detail.toAddrs ?? "(unknown recipient)")}`,
+  ];
+}
+
+/** Plain-text rendering of a forward. `originalText` is the original
+ * message's plain-text part (or its text content for rich mail). */
+function buildForwardBody(
+  detail: MessageDetail,
+  originalText: string | null,
+): string {
+  const original = originalText?.trim() ?? "";
   return [
     "",
     "",
-    "---------- Forwarded message ---------",
-    `From: ${clean(from)}`,
-    `Date: ${clean(date)}`,
-    `Subject: ${clean(detail.subject)}`,
-    `To: ${clean(detail.toAddrs ?? "(unknown recipient)")}`,
+    ...forwardHeaderLines(detail),
     "",
     original || "(No message body)",
   ].join("\n");
+}
+
+// --- Rich HTML forward compose editor ----------------------------------------
+// Forwarding an HTML email keeps the original markup, styling and inline
+// images, just like Gmail/Outlook/Apple Mail: the compose body is an editable
+// sandboxed document holding the forwarded header block and original HTML.
+// On send, embedded `data:` images become `cid:` references backed by
+// `multipart/related` parts, and the edited HTML is sent alongside its
+// standard `text/plain` alternative.
+
+const COMPOSE_EDITOR_ATTR = "data-one-mail-editor-style";
+const FORWARD_INTRO_ID = "one-mail-compose-intro";
+
+const FORWARD_HEADER_INLINE_STYLE =
+  "font-family: Arial, Helvetica, sans-serif; font-size: 14px; line-height: 1.5; color: #1d1d1b; margin: 14px 0;";
+
+const COMPOSE_EDITOR_CSS = `
+#${FORWARD_INTRO_ID} { min-height: 1.5em; }
+.one-mail-forward-header { margin: 14px 0; }
+img { max-width: 100%; height: auto; }
+`;
+
+// Active content/forms are stripped when rendering untrusted mail in the
+// compose editor. Original <style> blocks are kept (the iframe isolates them
+// from the app UI) and are stripped again of dangerous CSS constructs.
+const ACTIVE_CONTENT_ELEMENTS =
+  "script, iframe, frame, frameset, object, embed, applet, form, input, button, select, textarea, base, link, noscript, template";
+const FORWARD_STRIPPED_ELEMENTS = `${ACTIVE_CONTENT_ELEMENTS}, meta, title`;
+
+function sanitizeForwardCss(css: string): string {
+  return css
+    .replace(/@import[^;]*(;|$)/gi, "")
+    .replace(/expression\s*\([^)]*\)/gi, "")
+    .replace(/-moz-binding\s*:[^;]*(;|$)/gi, "")
+    .replace(/behavior\s*:[^;]*(;|$)/gi, "")
+    .replace(/javascript\s*:/gi, "");
+}
+
+function sanitizeForwardMarkup(root: Element, removeDocumentMeta: boolean): void {
+  root
+    .querySelectorAll(
+      removeDocumentMeta ? FORWARD_STRIPPED_ELEMENTS : ACTIVE_CONTENT_ELEMENTS,
+    )
+    .forEach((el) => el.remove());
+  root.querySelectorAll("style").forEach((styleEl) => {
+    const cleaned = sanitizeForwardCss(styleEl.textContent ?? "");
+    if (cleaned !== styleEl.textContent) styleEl.textContent = cleaned;
+  });
+  const elements = [root, ...Array.from(root.querySelectorAll("*"))];
+  for (const el of elements) {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value;
+      if (name.startsWith("on") || name === "srcdoc" || name === "contenteditable") {
+        el.removeAttribute(attr.name);
+      } else if (
+        (name === "href" ||
+          name === "src" ||
+          name === "xlink:href" ||
+          name === "action" ||
+          name === "formaction" ||
+          name === "poster") &&
+        /^\s*(javascript|vbscript|data\s*:\s*text\/html)/i.test(val)
+      ) {
+        el.removeAttribute(attr.name);
+      } else if (
+        name === "style" &&
+        /(expression\s*\(|-moz-binding|behavior\s*:|javascript\s*:)/i.test(val)
+      ) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  }
+}
+
+/** Builds the editable HTML document for forwarding a rich message:
+ * blank intro area, quoted header block, then the original HTML (including
+ * its styles and inline images, which message detail already resolved to
+ * data URIs for rendering). */
+function buildForwardComposeDocument(
+  detail: MessageDetail,
+  sourceHtml: string,
+): string {
+  const doc = new DOMParser().parseFromString(sourceHtml, "text/html");
+  if (doc.documentElement) sanitizeForwardMarkup(doc.documentElement, true);
+
+  const head = doc.head ?? doc.createElement("head");
+  if (!doc.head) doc.documentElement.insertBefore(head, doc.body);
+
+  const charset = doc.createElement("meta");
+  charset.setAttribute("charset", "utf-8");
+  head.insertBefore(charset, head.firstChild);
+
+  // Editor-only CSS goes first so original message styles win; it is removed
+  // again before sending so recipients never see our editor defaults.
+  const editorStyle = doc.createElement("style");
+  editorStyle.setAttribute(COMPOSE_EDITOR_ATTR, "");
+  editorStyle.textContent = COMPOSE_EDITOR_CSS;
+  head.insertBefore(editorStyle, charset.nextSibling);
+
+  const body = doc.body ?? doc.createElement("body");
+  if (!doc.body) doc.documentElement.appendChild(body);
+
+  const intro = doc.createElement("div");
+  intro.id = FORWARD_INTRO_ID;
+  intro.appendChild(doc.createElement("br"));
+
+  const headerBlock = doc.createElement("div");
+  headerBlock.className = "one-mail-forward-header";
+  headerBlock.setAttribute("style", FORWARD_HEADER_INLINE_STYLE);
+  forwardHeaderLines(detail).forEach((line, index) => {
+    if (index > 0) headerBlock.appendChild(doc.createElement("br"));
+    headerBlock.appendChild(doc.createTextNode(line));
+  });
+
+  body.insertBefore(headerBlock, body.firstChild);
+  body.insertBefore(intro, headerBlock);
+  return `<!doctype html>\n${doc.documentElement.outerHTML}`;
+}
+
+/** Visible text of the compose editor document, used for the standard
+ * text/plain MIME alternative and for empty-body validation. */
+function extractComposeText(doc: Document): string {
+  if (!doc.body) return "";
+  const rendered = typeof doc.body.innerText === "string" ? doc.body.innerText : "";
+  const fallback = htmlToPlainText(doc.body.innerHTML);
+  return (rendered.trim() ? rendered : fallback)
+    .replace(/\u00a0/g, " ")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+}
+
+function extensionForImageMime(mime: string): string {
+  switch (mime) {
+    case "image/png":
+      return "png";
+    case "image/jpeg":
+    case "image/jpg":
+      return "jpg";
+    case "image/gif":
+      return "gif";
+    case "image/webp":
+      return "webp";
+    case "image/svg+xml":
+      return "svg";
+    case "image/bmp":
+      return "bmp";
+    case "image/avif":
+      return "avif";
+    case "image/x-icon":
+      return "ico";
+    default:
+      return "img";
+  }
+}
+
+/** Serializes the edited compose document for sending: removes editor-only
+ * styles, promotes embedded data-URI images to `cid:` references backed by
+ * inline MIME parts, and returns the HTML plus those parts. */
+function serializeComposeHtml(doc: Document): {
+  html: string;
+  inlineImages: SendInlineImage[];
+} {
+  const root = doc.documentElement.cloneNode(true) as HTMLElement;
+  root
+    .querySelectorAll(`style[${COMPOSE_EDITOR_ATTR}]`)
+    .forEach((el) => el.remove());
+  sanitizeForwardMarkup(root, false);
+
+  const inlineImages: SendInlineImage[] = [];
+  const cidByData = new Map<string, string>();
+  let counter = 0;
+  const stamp = Date.now().toString(36);
+
+  const html = `<!doctype html>\n${root.outerHTML}`.replace(
+    /data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=]+)/gi,
+    (_match, rawMime: string, data: string) => {
+      const mime = rawMime.toLowerCase();
+      const key = `${mime}:${data}`;
+      let contentId = cidByData.get(key);
+      if (!contentId) {
+        counter += 1;
+        contentId = `inline-${counter}-${stamp}@one-mail.local`;
+        cidByData.set(key, contentId);
+        inlineImages.push({
+          contentId,
+          filename: `inline-${counter}.${extensionForImageMime(mime)}`,
+          mime,
+          dataBase64: data,
+        });
+      }
+      return `cid:${contentId}`;
+    },
+  );
+  return { html, inlineImages };
 }
 
 // --- Date helpers -------------------------------------------------------------
@@ -1183,6 +1395,9 @@ function App() {
   const [showComposeCcBcc, setShowComposeCcBcc] = useState(false);
   const [composeSubject, setComposeSubject] = useState("");
   const [composeBody, setComposeBody] = useState("");
+  // Non-null for rich forwards: the editable HTML document rendered in the
+  // compose iframe. Plain-text compose keeps using the textarea + composeBody.
+  const [composeEditorDoc, setComposeEditorDoc] = useState<string | null>(null);
   const [composeAttachments, setComposeAttachments] = useState<ComposeAttachment[]>([]);
   const [composeAttachmentError, setComposeAttachmentError] = useState<string | null>(null);
   const [composeSending, setComposeSending] = useState(false);
@@ -1190,6 +1405,7 @@ function App() {
   const [forwardPreparing, setForwardPreparing] = useState(false);
   const composeFileInputRef = useRef<HTMLInputElement>(null);
   const composeToRef = useRef<HTMLInputElement>(null);
+  const composeEditorRef = useRef<HTMLIFrameElement>(null);
 
   const composeAttachmentBytes = useMemo(
     () => composeAttachments.reduce((sum, item) => sum + item.size, 0),
@@ -2106,6 +2322,7 @@ function App() {
       to?: string;
       subject?: string;
       body?: string;
+      html?: string;
       attachments?: ComposeAttachment[];
       attachmentNotice?: string | null;
     }) => {
@@ -2123,6 +2340,7 @@ function App() {
       setShowComposeCcBcc(false);
       setComposeSubject(prefill?.subject ?? "");
       setComposeBody(prefill?.body ?? "");
+      setComposeEditorDoc(prefill?.html ?? null);
       setComposeAttachments(prefill?.attachments ?? []);
       setComposeAttachmentError(prefill?.attachmentNotice ?? null);
       setComposeError(null);
@@ -2186,6 +2404,26 @@ function App() {
     setComposeAttachmentError(null);
   }, []);
 
+  const handleComposeEditorLoad = useCallback((frame: HTMLIFrameElement) => {
+    const doc = frame.contentDocument;
+    if (!doc?.body) return;
+    try {
+      doc.designMode = "on";
+    } catch (e) {
+      console.error("enabling compose editor:", e);
+    }
+    // Links in a forwarded message are content, not navigation. Keep clicks
+    // in the editor so the message never navigates away while editing.
+    doc.addEventListener("click", (event) => {
+      const target = event.target as Element | null;
+      if (target?.closest?.("a")) event.preventDefault();
+    });
+    doc.addEventListener("input", () => {
+      setComposeBody(extractComposeText(doc));
+    });
+    setComposeBody(extractComposeText(doc));
+  }, []);
+
   const sendCompose = useCallback(async () => {
     const to = parseRecipients(composeTo);
     const cc = parseRecipients(composeCc);
@@ -2207,7 +2445,24 @@ function App() {
       setComposeError("Add a subject before sending.");
       return;
     }
-    if (!composeBody.trim()) {
+    let bodyText = composeBody;
+    let bodyHtml: string | null = null;
+    let inlineImages: SendInlineImage[] = [];
+    if (composeEditorDoc !== null) {
+      const doc = composeEditorRef.current?.contentDocument;
+      if (!doc?.body) {
+        setComposeError("The message editor is still loading. Try again in a moment.");
+        return;
+      }
+      bodyText = extractComposeText(doc);
+      if (!bodyText.trim()) {
+        setComposeError("Write a message before sending.");
+        return;
+      }
+      const serialized = serializeComposeHtml(doc);
+      bodyHtml = serialized.html;
+      inlineImages = serialized.inlineImages;
+    } else if (!composeBody.trim()) {
       setComposeError("Write a message before sending.");
       return;
     }
@@ -2235,7 +2490,9 @@ function App() {
         cc,
         bcc,
         subject: composeSubject,
-        body: composeBody,
+        body: bodyText,
+        bodyHtml,
+        inlineImages,
         attachments,
       });
       setShowCompose(false);
@@ -2252,6 +2509,7 @@ function App() {
     composeBcc,
     composeSubject,
     composeBody,
+    composeEditorDoc,
     composeAttachments,
     composeAttachmentBytes,
     pushToast,
@@ -2291,7 +2549,8 @@ function App() {
         mode: "forward",
         accountId: d.accountId,
         subject: forwardSubject(d.subject),
-        body: buildForwardBody(d),
+        body: buildForwardBody(d, d.bodyText),
+        html: d.bodyHtml ? buildForwardComposeDocument(d, d.bodyHtml) : undefined,
         attachments: originals,
         attachmentNotice: skippedNotice,
       });
@@ -3519,15 +3778,29 @@ function App() {
               />
             </label>
 
-            <label>
-              Message
-              <textarea
-                rows={10}
-                value={composeBody}
-                onChange={(e) => setComposeBody(e.currentTarget.value)}
-                placeholder="Write your message…"
-              />
-            </label>
+            {composeEditorDoc !== null ? (
+              <div className="compose-message-field">
+                <span>Message</span>
+                <iframe
+                  ref={composeEditorRef}
+                  className="compose-editor-frame"
+                  title="Message"
+                  sandbox="allow-same-origin"
+                  srcDoc={composeEditorDoc}
+                  onLoad={(e) => handleComposeEditorLoad(e.currentTarget)}
+                />
+              </div>
+            ) : (
+              <label>
+                Message
+                <textarea
+                  rows={10}
+                  value={composeBody}
+                  onChange={(e) => setComposeBody(e.currentTarget.value)}
+                  placeholder="Write your message…"
+                />
+              </label>
+            )}
 
             <div className="compose-attachments">
               <div className="compose-attachment-bar">
