@@ -3283,6 +3283,7 @@ struct MessageDetail {
 
 struct ParsedAttachment {
     filename: String,
+    mime: String,
     bytes: Vec<u8>,
 }
 
@@ -3356,6 +3357,13 @@ fn parse_full_message(raw: &[u8]) -> Result<ParsedFull, String> {
                 .attachment_name()
                 .unwrap_or("attachment")
                 .to_string(),
+            mime: p
+                .content_type()
+                .map(|ct| match ct.subtype() {
+                    Some(subtype) => format!("{}/{}", ct.ctype(), subtype),
+                    None => ct.ctype().to_string(),
+                })
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
             bytes: p.decoded().into_owned(),
         })
         .collect();
@@ -5148,6 +5156,87 @@ async fn save_attachment(
     Ok(dest.display().to_string())
 }
 
+/// One original attachment carried into a forwarded draft. Bytes travel
+/// base64-encoded through the webview boundary, like newly picked files.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ForwardAttachment {
+    index: usize,
+    filename: String,
+    mime: String,
+    size: usize,
+    data_base64: String,
+}
+
+/// An original attachment left out of a forward because it does not fit under
+/// the outgoing attachment cap. Reported so the UI can tell the user.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkippedForwardAttachment {
+    filename: String,
+    size: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ForwardedAttachments {
+    attachments: Vec<ForwardAttachment>,
+    skipped: Vec<SkippedForwardAttachment>,
+}
+
+/// Splits original attachments into those that fit under the outgoing size
+/// cap (base64-encoded for transport) and those that must be skipped.
+fn prepare_forward_attachments(attachments: &[ParsedAttachment]) -> ForwardedAttachments {
+    prepare_forward_attachments_with_cap(attachments, MAX_ATTACHMENT_BYTES)
+}
+
+fn prepare_forward_attachments_with_cap(
+    attachments: &[ParsedAttachment],
+    max_bytes: usize,
+) -> ForwardedAttachments {
+    use base64::Engine as _;
+    let mut total = 0usize;
+    let mut included = Vec::new();
+    let mut skipped = Vec::new();
+    for (index, attachment) in attachments.iter().enumerate() {
+        if total.saturating_add(attachment.bytes.len()) > max_bytes {
+            skipped.push(SkippedForwardAttachment {
+                filename: attachment.filename.clone(),
+                size: attachment.bytes.len(),
+            });
+            continue;
+        }
+        total += attachment.bytes.len();
+        included.push(ForwardAttachment {
+            index,
+            filename: attachment.filename.clone(),
+            mime: attachment.mime.clone(),
+            size: attachment.bytes.len(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&attachment.bytes),
+        });
+    }
+    ForwardedAttachments {
+        attachments: included,
+        skipped,
+    }
+}
+
+/// Loads a message's original attachments for the Forward compose modal.
+/// Mirrors the inline-image handling of message detail: only real file
+/// attachments are included, and oversized ones are skipped and reported.
+#[tauri::command]
+async fn fetch_forward_attachments(
+    db: tauri::State<'_, DbState>,
+    message_id: i64,
+) -> Result<ForwardedAttachments, String> {
+    let (account, msg) = load_message_and_account(&db, message_id)?;
+    let secret = get_secret(account.id)?;
+    let (raw, _) =
+        fetch_raw_message(&account, &secret, &msg.mailbox_name, msg.uid, false).await?;
+    let parsed = parse_full_message(&raw)?;
+    Ok(prepare_forward_attachments(&parsed.attachments))
+}
+
 /// One attachment picked in the compose modal. Bytes travel base64-encoded
 /// through the webview boundary; the backend decodes them and enforces the cap.
 #[derive(Debug, serde::Deserialize)]
@@ -5912,7 +6001,50 @@ mod tests {
         assert!(!html.contains("cid:img1"));
         assert_eq!(parsed.attachments.len(), 1, "only the real file attachment is listed");
         assert_eq!(parsed.attachments[0].filename, "notes.txt");
+        assert_eq!(parsed.attachments[0].mime, "text/plain");
         assert_eq!(parsed.attachments[0].bytes, b"hello");
+    }
+
+    #[test]
+    fn forward_attachments_encode_fitting_files_and_skip_oversized_ones() {
+        use super::{prepare_forward_attachments_with_cap, ParsedAttachment};
+
+        let attachments = vec![
+            ParsedAttachment {
+                filename: "notes.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"hello".to_vec(),
+            },
+            ParsedAttachment {
+                filename: "huge.bin".into(),
+                mime: "application/octet-stream".into(),
+                bytes: vec![1u8; 9],
+            },
+            ParsedAttachment {
+                filename: "tiny.bin".into(),
+                mime: "application/octet-stream".into(),
+                bytes: vec![2u8; 2],
+            },
+        ];
+        // Cap of 7 bytes: notes (5) + tiny (2) fit, huge (9) is skipped.
+        let prepared = prepare_forward_attachments_with_cap(&attachments, 7);
+        assert_eq!(prepared.attachments.len(), 2);
+        assert_eq!(prepared.attachments[0].index, 0);
+        assert_eq!(prepared.attachments[0].filename, "notes.txt");
+        assert_eq!(prepared.attachments[0].mime, "text/plain");
+        assert_eq!(prepared.attachments[0].size, 5);
+        assert_eq!(prepared.attachments[1].index, 2);
+        assert_eq!(prepared.attachments[1].filename, "tiny.bin");
+        assert_eq!(prepared.skipped.len(), 1);
+        assert_eq!(prepared.skipped[0].filename, "huge.bin");
+        assert_eq!(prepared.skipped[0].size, 9);
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&prepared.attachments[0].data_base64)
+                .expect("decode forwarded attachment"),
+            b"hello"
+        );
     }
 
     #[test]
@@ -6613,6 +6745,7 @@ pub fn run() {
             get_update_mode,
             set_close_to_tray,
             save_attachment,
+            fetch_forward_attachments,
             send_email
         ])
         // On regaining focus, tell the UI to re-read the cache: while the

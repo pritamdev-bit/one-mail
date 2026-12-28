@@ -672,9 +672,33 @@ function formatSize(bytes: number): string {
 
 // --- Compose helpers ----------------------------------------------------------
 
-interface ComposeAttachment {
-  key: string;
-  file: File;
+type ComposeAttachment =
+  | {
+      key: string;
+      source: "file";
+      name: string;
+      size: number;
+      mime: string;
+      file: File;
+    }
+  | {
+      key: string;
+      source: "forwarded";
+      name: string;
+      size: number;
+      mime: string;
+      dataBase64: string;
+    };
+
+interface ForwardedAttachments {
+  attachments: {
+    index: number;
+    filename: string;
+    mime: string;
+    size: number;
+    dataBase64: string;
+  }[];
+  skipped: { filename: string; size: number }[];
 }
 
 /** Total cap across all attachments; must match `MAX_ATTACHMENT_BYTES` in Rust. */
@@ -700,6 +724,94 @@ function fileToBase64(file: File): Promise<string> {
     };
     reader.readAsDataURL(file);
   });
+}
+
+/** Prefix a forwarded subject once; existing Fwd:/Fw: prefixes are kept. */
+function forwardSubject(subject: string): string {
+  const trimmed = subject.trim();
+  return /^(fwd|fw):/i.test(trimmed) ? trimmed : `Fwd: ${trimmed}`;
+}
+
+/** Extract readable plain text from an HTML-only message body for forwarding. */
+function htmlToPlainText(html: string): string {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc
+    .querySelectorAll("script, style, noscript, template, head")
+    .forEach((el) => el.remove());
+  const blockTags = new Set([
+    "P",
+    "DIV",
+    "SECTION",
+    "ARTICLE",
+    "HEADER",
+    "FOOTER",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "UL",
+    "OL",
+    "LI",
+    "BLOCKQUOTE",
+    "PRE",
+    "TR",
+    "TABLE",
+    "HR",
+  ]);
+  const render = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+    if (node.nodeType !== Node.ELEMENT_NODE) return "";
+    const el = node as Element;
+    if (el.tagName === "BR") return "\n";
+    const inner = Array.from(el.childNodes).map(render).join("");
+    if (el.tagName === "LI") return `- ${inner}\n`;
+    if (blockTags.has(el.tagName)) return `\n${inner}\n`;
+    return inner;
+  };
+  return Array.from(doc.body.childNodes)
+    .map(render)
+    .join("")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\u00a0/g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Build the quoted original for a forwarded plain-text draft. */
+function buildForwardBody(detail: MessageDetail): string {
+  const clean = (value: string) => value.replace(/[\r\n]+/g, " ").trim();
+  const from =
+    detail.fromName && detail.fromAddr
+      ? `${detail.fromName} <${detail.fromAddr}>`
+      : (detail.fromAddr ?? detail.fromName ?? "(unknown sender)");
+  let date = "(unknown date)";
+  if (detail.date) {
+    const parsed = new Date(detail.date);
+    date = Number.isNaN(parsed.getTime())
+      ? detail.date
+      : parsed.toLocaleString();
+  }
+  const original = detail.bodyText?.trim()
+    ? detail.bodyText.trim()
+    : detail.bodyHtml
+      ? htmlToPlainText(detail.bodyHtml)
+      : "";
+  return [
+    "",
+    "",
+    "---------- Forwarded message ---------",
+    `From: ${clean(from)}`,
+    `Date: ${clean(date)}`,
+    `Subject: ${clean(detail.subject)}`,
+    `To: ${clean(detail.toAddrs ?? "(unknown recipient)")}`,
+    "",
+    original || "(No message body)",
+  ].join("\n");
 }
 
 // --- Date helpers -------------------------------------------------------------
@@ -1063,6 +1175,7 @@ function App() {
   const [savedPaths, setSavedPaths] = useState<Record<number, string>>({});
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [showCompose, setShowCompose] = useState(false);
+  const [composeMode, setComposeMode] = useState<"new" | "forward">("new");
   const [composeAccountId, setComposeAccountId] = useState(0);
   const [composeTo, setComposeTo] = useState("");
   const [composeCc, setComposeCc] = useState("");
@@ -1074,12 +1187,19 @@ function App() {
   const [composeAttachmentError, setComposeAttachmentError] = useState<string | null>(null);
   const [composeSending, setComposeSending] = useState(false);
   const [composeError, setComposeError] = useState<string | null>(null);
+  const [forwardPreparing, setForwardPreparing] = useState(false);
   const composeFileInputRef = useRef<HTMLInputElement>(null);
+  const composeToRef = useRef<HTMLInputElement>(null);
 
   const composeAttachmentBytes = useMemo(
-    () => composeAttachments.reduce((sum, item) => sum + item.file.size, 0),
+    () => composeAttachments.reduce((sum, item) => sum + item.size, 0),
     [composeAttachments],
   );
+
+  // Put the cursor in To as soon as compose (new, reply or forward) opens.
+  useEffect(() => {
+    if (showCompose) composeToRef.current?.focus();
+  }, [showCompose]);
 
   const selectedPreset = useMemo(
     () => presets.find((p) => p.id === formProvider) ?? presets[0],
@@ -1980,11 +2100,20 @@ function App() {
   );
 
   const openCompose = useCallback(
-    (prefill?: { accountId: number; to: string; subject: string }) => {
+    (prefill?: {
+      mode?: "new" | "forward";
+      accountId?: number;
+      to?: string;
+      subject?: string;
+      body?: string;
+      attachments?: ComposeAttachment[];
+      attachmentNotice?: string | null;
+    }) => {
       if (accounts.length === 0) {
         setStatus("Add an account first (bottom-left), then compose.");
         return;
       }
+      setComposeMode(prefill?.mode ?? "new");
       setComposeAccountId(
         prefill?.accountId ?? accountFilter ?? accounts[0].id,
       );
@@ -1993,9 +2122,9 @@ function App() {
       setComposeBcc("");
       setShowComposeCcBcc(false);
       setComposeSubject(prefill?.subject ?? "");
-      setComposeBody("");
-      setComposeAttachments([]);
-      setComposeAttachmentError(null);
+      setComposeBody(prefill?.body ?? "");
+      setComposeAttachments(prefill?.attachments ?? []);
+      setComposeAttachmentError(prefill?.attachmentNotice ?? null);
       setComposeError(null);
       setShowCompose(true);
     },
@@ -2005,14 +2134,14 @@ function App() {
   const pickComposeAttachments = useCallback(
     (files: FileList | null) => {
       if (!files || files.length === 0) return;
-      let total = composeAttachments.reduce((sum, item) => sum + item.file.size, 0);
+      let total = composeAttachments.reduce((sum, item) => sum + item.size, 0);
       const seen = new Set(composeAttachments.map((item) => item.key));
       const accepted: ComposeAttachment[] = [];
       const rejected: string[] = [];
       let duplicates = 0;
 
       for (const file of Array.from(files)) {
-        const key = `${file.name}:${file.size}:${file.lastModified}`;
+        const key = `file:${file.name}:${file.size}:${file.lastModified}`;
         if (seen.has(key)) {
           duplicates += 1;
           continue;
@@ -2023,7 +2152,14 @@ function App() {
         }
         seen.add(key);
         total += file.size;
-        accepted.push({ key, file });
+        accepted.push({
+          key,
+          source: "file",
+          name: file.name,
+          size: file.size,
+          mime: file.type || "application/octet-stream",
+          file,
+        });
       }
 
       if (accepted.length > 0) {
@@ -2084,10 +2220,13 @@ function App() {
     setComposeError(null);
     try {
       const attachments = await Promise.all(
-        composeAttachments.map(async ({ file }) => ({
-          filename: file.name,
-          mime: file.type || "application/octet-stream",
-          dataBase64: await fileToBase64(file),
+        composeAttachments.map(async (item) => ({
+          filename: item.name,
+          mime: item.mime || "application/octet-stream",
+          dataBase64:
+            item.source === "file"
+              ? await fileToBase64(item.file)
+              : item.dataBase64,
         })),
       );
       const msg = await invoke<string>("send_email", {
@@ -2117,6 +2256,51 @@ function App() {
     composeAttachmentBytes,
     pushToast,
   ]);
+
+  // Forward: open the compose modal prefilled with a quoted copy of the open
+  // message and its original attachments. Attachment bytes are fetched first
+  // (and capped at 12 MB by the backend) so a failed or slow download never
+  // lets the user send a forward that silently lost its files.
+  const forwardSelected = useCallback(async () => {
+    if (!detail || forwardPreparing) return;
+    const d = detail;
+    setForwardPreparing(true);
+    try {
+      let payload: ForwardedAttachments = { attachments: [], skipped: [] };
+      if (d.attachments.length > 0) {
+        payload = await invoke<ForwardedAttachments>(
+          "fetch_forward_attachments",
+          { messageId: d.id },
+        );
+      }
+      const originals: ComposeAttachment[] = payload.attachments.map((att) => ({
+        key: `forward:${d.id}:${att.index}`,
+        source: "forwarded",
+        name: att.filename,
+        size: att.size,
+        mime: att.mime,
+        dataBase64: att.dataBase64,
+      }));
+      const skippedNotice =
+        payload.skipped.length > 0
+          ? `Skipped ${payload.skipped
+              .map((att) => `${att.filename} (${formatSize(att.size)})`)
+              .join(", ")} from the original attachments — attachments are limited to 12 MB in total.`
+          : null;
+      openCompose({
+        mode: "forward",
+        accountId: d.accountId,
+        subject: forwardSubject(d.subject),
+        body: buildForwardBody(d),
+        attachments: originals,
+        attachmentNotice: skippedNotice,
+      });
+    } catch (e) {
+      pushToast("error", `Couldn't prepare forward: ${String(e)}`);
+    } finally {
+      setForwardPreparing(false);
+    }
+  }, [detail, forwardPreparing, openCompose, pushToast]);
 
   // Switching account (sidebar row or top dropdown) navigates to that
   // account's inbox list — closing any open message, even one loaded from
@@ -3020,6 +3204,14 @@ function App() {
                     <button
                       type="button"
                       className="btn"
+                      disabled={forwardPreparing}
+                      onClick={() => void forwardSelected()}
+                    >
+                      {forwardPreparing ? "Preparing…" : "Forward"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
                       onClick={() => void toggleRead()}
                     >
                       {detail.isRead ? "Mark unread" : "Mark read"}
@@ -3240,7 +3432,7 @@ function App() {
             }}
           >
             <div className="compose-head">
-              <h2>New Message</h2>
+              <h2>{composeMode === "forward" ? "Forward Message" : "New Message"}</h2>
               <button
                 type="button"
                 className="btn small"
@@ -3270,6 +3462,7 @@ function App() {
               <label>
                 To
                 <input
+                  ref={composeToRef}
                   type="text"
                   value={composeTo}
                   onChange={(e) => setComposeTo(e.currentTarget.value)}
@@ -3367,21 +3560,21 @@ function App() {
 
               {composeAttachments.length > 0 && (
                 <ul className="compose-attachment-list">
-                  {composeAttachments.map(({ key, file }) => (
-                    <li key={key} className="compose-attachment-item">
+                  {composeAttachments.map((item) => (
+                    <li key={item.key} className="compose-attachment-item">
                       <PaperclipIcon />
-                      <span className="compose-attachment-name" title={file.name}>
-                        {file.name}
+                      <span className="compose-attachment-name" title={item.name}>
+                        {item.name}
                       </span>
                       <span className="compose-attachment-size">
-                        {formatSize(file.size)}
+                        {formatSize(item.size)}
                       </span>
                       <button
                         type="button"
                         className="compose-attachment-remove"
-                        onClick={() => removeComposeAttachment(key)}
+                        onClick={() => removeComposeAttachment(item.key)}
                         disabled={composeSending}
-                        aria-label={`Remove ${file.name}`}
+                        aria-label={`Remove ${item.name}`}
                       >
                         ✕
                       </button>
